@@ -2,6 +2,12 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [1.0.60] - 2026-11-30
+
+### Changed
+
+- No change since 1.0.53 except the version number; versions 1.0.54 to 1.0.59 were local builds and were never published
+
 ## [1.0.53] - 2026-11-26
 
 ### Fixed
