@@ -2,6 +2,22 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [1.0.61] - 2026-12-02
+
+### Added
+
+- The server publishes a `.capturing` heartbeat beside the sink FIFO - an epoch-millisecond stamp refreshed while capture frames arrive and removed when the active tab stops - so the recorder side can tell whether the microphone runs
+- `jupyterlab_audio install` places a PATH-first `/usr/local/bin/rec` gate that refuses a PulseAudio-default recording with exit 1 and `rec: microphone capture is not running - enable the microphone in the JupyterLab status bar before recording` when the heartbeat is absent or older than 500 ms; `rec --version`, `--help` and every non-PulseAudio invocation pass through, and a recording with capture running execs the real `rec`
+
+### Changed
+
+- Gate ownership is decided by file content: install refuses a foreign `/usr/local/bin/rec` (including a binary) instead of crashing, and validate reports a missing or shadowed gate
+- Install, validate, the README and the enable guide state that `/usr/local/bin` must precede `/usr/bin` on PATH, that a shell which has already run `rec` may keep the old path so a new shell is needed, and that an upgrade needs the Jupyter server restarted to load the heartbeat
+
+### Fixed
+
+- A recording started with the microphone off used to hang in libpulse and leave a 0-byte file; it now exits 1 within a second with the message and writes no file (DEF-REC-27-REC-HANG)
+
 ## [1.0.60] - 2026-11-30
 
 ### Changed

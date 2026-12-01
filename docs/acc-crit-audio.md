@@ -170,7 +170,7 @@ Server websocket handler and the FIFO sink
   - log: 2026-09-28T08:54:26Z @kj edited importance added "HIGH"; test added "set sink_path in server config, stream with no reader, assert the path is never created"; test-tags added "INTEGRATION"
   - log: 2026-09-28T09:16:30Z @kj closed: verified in v1.0.11
   - log: 2026-11-06T16:30:02Z @kj coded SINK-PATH
-- [x] `ACC-BRIDGE-13-NO-DISK` **C5 no disk capture** - HIGH; audio is never written to a regular file or persisted; only the FIFO (a pipe) is touched
+- [x] `ACC-BRIDGE-13-NO-DISK` **C5 no disk capture** - HIGH; audio is never written to a regular file or persisted; only the FIFO (a pipe) is touched; the capture heartbeat is a timestamp beside the FIFO, never audio
   - evidence: test_regular_file_at_sink_path_is_never_written green after DEF-BRIDGE-4-REGULAR-FILE: file stays 0 bytes
   - test-tags: INTEGRATION
   - test: put a regular file at sink_path, stream frames, assert the file is unchanged
@@ -179,6 +179,7 @@ Server websocket handler and the FIFO sink
   - log: 2026-09-28T09:16:30Z @kj closed: verified in v1.0.11
   - log: 2026-11-06T16:30:02Z @kj coded NO-DISK
   - log: 2026-11-06T16:30:06Z @kj edited evidence "test_regular_file_at_sink_path_is_never_written green after DEF-BRIDGE-4: file stays 0 bytes" -> "test_regular_file_at_sink_path_is_never_written green after DEF-BRIDGE-4-REGULAR-FILE: file stays 0 bytes"
+  - log: 2026-12-01T21:56:55Z @kj amended text "audio is never written to a regular file or persisted; only the FIFO (a pipe) is touched" -> "audio is never written to a regular file or persisted; only the FIFO (a pipe) is touched; the capture heartbeat is a timestamp beside the FIFO, never audio"; reason: state that the capture heartbeat is a timestamp, never audio, so the new output does not contradict the no-disk boundary
 
 ## D. Lifecycle and robustness `LIFE`
 
@@ -313,7 +314,7 @@ What the extension must not do; the separate plumbing layer owns it
   - log: 2026-09-28T09:16:31Z @kj edited test "search the extension for speech-to-text or transcription code, assert none" -> "scan the server modules: no speech-to-text library imported"
   - log: 2026-09-28T09:16:31Z @kj closed: verified in v1.0.11
   - log: 2026-11-06T16:30:02Z @kj coded NO-STT
-- [x] `ACC-SCOPE-25-BOUNDARY` **F4 Responsibility ends at the FIFOs** - MEDIUM; for capture, the extension's downstream responsibility ends at delivering correct PCM (B1-B4) to the sink (C2); for playback it begins at reading speaker.fifo (G) or at the file that audio:player names (H); the extension may play files through PulseAudio, and between the FIFOs and the audio programs PulseAudio is the separate plumbing layer; it never starts, stops or configures the daemon, never records and never transcribes
+- [x] `ACC-SCOPE-25-BOUNDARY` **F4 Responsibility ends at the FIFOs** - MEDIUM; for capture, the extension's downstream responsibility ends at delivering correct PCM (B1-B4) to the sink (C2); for playback it begins at reading speaker.fifo (G) or at the file that audio:player names (H); the extension may play files through PulseAudio, and between the FIFOs and the audio programs PulseAudio is the separate plumbing layer; it never starts, stops or configures the daemon, never records and never transcribes; the capture heartbeat is a timestamp beside the FIFO, never audio
   - evidence: test_boundary green (no processes, no audio tools); routes.on_message only calls sink.write; C2 tests green
   - test-tags: UNIT, INTEGRATION
   - test: scope scan plus the C2 tests: the handler's only output is sink.write of the received frame
@@ -325,6 +326,7 @@ What the extension must not do; the separate plumbing layer owns it
   - log: 2026-11-06T17:43:15Z @kj edited text "for capture, the extension's downstream responsibility ends at delivering correct PCM (B1-B4) to the sink (C2); for playback it begins at reading speaker.fifo (G); PulseAudio between the FIFOs and the audio programs is the separate plumbing layer" -> "for capture, the extension's downstream responsibility ends at delivering correct PCM (B1-B4) to the sink (C2); for playback it begins at reading speaker.fifo (G) or the file that voice-capture:play-file names (G15); PulseAudio between the FIFOs and the audio programs is the separate plumbing layer"
   - log: 2026-11-09T01:31:49Z @kj amended text "for capture, the extension's downstream responsibility ends at delivering correct PCM (B1-B4) to the sink (C2); for playback it begins at reading speaker.fifo (G) or the file that voice-capture:play-file names (G15); PulseAudio between the FIFOs and the audio programs is the separate plumbing layer" -> "for capture, the extension's downstream responsibility ends at delivering correct PCM (B1-B4) to the sink (C2); for playback it begins at reading speaker.fifo (G) or at the file that voice-capture:player names (H); the extension may play files through PulseAudio, and between the FIFOs and the audio programs PulseAudio is the separate plumbing layer; it never starts, stops or configures the daemon, never records and never transcribes"; reason: the player replaces play-file and the boundary gains the playback permission
   - log: 2026-11-11T23:47:20Z @kj amended text "for capture, the extension's downstream responsibility ends at delivering correct PCM (B1-B4) to the sink (C2); for playback it begins at reading speaker.fifo (G) or at the file that voice-capture:player names (H); the extension may play files through PulseAudio, and between the FIFOs and the audio programs PulseAudio is the separate plumbing layer; it never starts, stops or configures the daemon, never records and never transcribes" -> "for capture, the extension's downstream responsibility ends at delivering correct PCM (B1-B4) to the sink (C2); for playback it begins at reading speaker.fifo (G) or at the file that audio:player names (H); the extension may play files through PulseAudio, and between the FIFOs and the audio programs PulseAudio is the separate plumbing layer; it never starts, stops or configures the daemon, never records and never transcribes"; reason: command id renamed from voice-capture:player to audio:player
+  - log: 2026-12-01T21:56:53Z @kj amended text "for capture, the extension's downstream responsibility ends at delivering correct PCM (B1-B4) to the sink (C2); for playback it begins at reading speaker.fifo (G) or at the file that audio:player names (H); the extension may play files through PulseAudio, and between the FIFOs and the audio programs PulseAudio is the separate plumbing layer; it never starts, stops or configures the daemon, never records and never transcribes" -> "for capture, the extension's downstream responsibility ends at delivering correct PCM (B1-B4) to the sink (C2); for playback it begins at reading speaker.fifo (G) or at the file that audio:player names (H); the extension may play files through PulseAudio, and between the FIFOs and the audio programs PulseAudio is the separate plumbing layer; it never starts, stops or configures the daemon, never records and never transcribes; the capture heartbeat is a timestamp beside the FIFO, never audio"; reason: state that the capture heartbeat is a timestamp, never audio, so the new output does not contradict the capture boundary
 
 ## G. Speaker output `SPEAK`
 
@@ -982,3 +984,19 @@ Commands shipped with the extension for the operator shell
   - test-tags: UNIT
   - log: 2026-11-25T13:17:27Z @kj added
   - log: 2026-11-25T13:27:23Z @kj closed
+
+## Virtual source recording `REC`
+
+Recording from the voicein source with SoX rec while the browser capture is on or off - audio when on, a hard failure when off
+
+- log: 2026-12-01T21:23:52Z @kj category created
+
+- [x] `ACC-REC-111-MIC-OFF` **Recording with the microphone off fails hard** - HIGH; with no microphone capture running, recording from the default source fails hard: the command exits with a non-zero code and an error naming the cause, within the bound; it never hangs and never leaves a silent or empty file
+  - evidence: gates.json: pytest exit 0 - 172 passed, 0 failed, 0 skipped; test_rec_gate.py 4 of 4 passed run separately: test_rec_refused_without_capture, test_rec_refused_with_a_stale_marker, test_rec_records_with_capture_on, test_rec_probe_passes_with_capture_off; test_routes.py 43, test_cli.py 101, test_boundary.py 4; jest exit 0 - 8 suites passed of 8, 95 tests passed of 95; lint exit 0 - stylelint, prettier:check and eslint clean, 0 errors, 0 warnings; log /home/lab/workspace/private/jupyterlab/jupyterlab_audio_extension/tmp/workflows/rec-hang/impl/logs/gates-pytest.log
+  - test: pytest jupyterlab_audio_extension/tests/test_rec_gate.py: off and stale refuse with exit 1 under 1 s and no file; on records non-silent audio; the probe rec --version passes; test_routes.py covers the marker lifecycle and test_cli.py the gate install
+  - test-tags: INTEGRATION, FUNCTIONAL
+  - mechanism: 2026-12-01T21:56:35Z @kj the extension publishes capture activity as an epoch-millisecond heartbeat file beside the sink FIFO, refreshed while binary stream frames arrive; jupyterlab_audio install puts a PATH-first rec gate that refuses a PulseAudio-default recording with exit 1 while the heartbeat is absent or older than 500 ms
+  - log: 2026-12-01T21:23:52Z @kj added
+  - log: 2026-12-01T21:56:35Z @kj mechanism updated "2026-12-01T21:23:52Z @kj the extension makes the default source absent or refuses the recording whenever no tab captures, so the recorder fails at open with a non-zero code" -> "the extension publishes capture activity as an epoch-millisecond heartbeat file beside the sink FIFO, refreshed while binary stream frames arrive; jupyterlab_audio install puts a PATH-first rec gate that refuses a PulseAudio-default recording with exit 1 while the heartbeat is absent or older than 500 ms"
+  - log: 2026-12-01T21:56:37Z @kj edited test "pytest with an isolated PulseAudio daemon: rec with no FIFO writer exits non-zero with an error within the bound, and the same rec with the browser path writing records audio" -> "pytest jupyterlab_audio_extension/tests/test_rec_gate.py: off and stale refuse with exit 1 under 1 s and no file; on records non-silent audio; the probe rec --version passes; test_routes.py covers the marker lifecycle and test_cli.py the gate install"
+  - log: 2026-12-01T21:56:42Z @kj closed; reason: close ACC-REC-111-MIC-OFF on the rec-hang gates.json acceptance run

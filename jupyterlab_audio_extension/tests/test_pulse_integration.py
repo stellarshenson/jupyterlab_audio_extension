@@ -17,6 +17,8 @@ import wave
 
 import pytest
 
+from jupyterlab_audio_extension.sink import CAPTURE_MARKER_NAME
+
 
 def _pulse_up() -> bool:
     if shutil.which("pactl") is None:
@@ -107,6 +109,11 @@ def test_round_trip_fifo_to_recorder(tmp_path):
         pytest.skip("no pipe-source FIFO available")
 
     _drain(fifo)
+    # A fresh capture heartbeat lets the installed rec gate exec the real rec, so this
+    # round trip exercises the FIFO chain, not the gate.
+    marker = os.path.join(os.path.dirname(fifo), CAPTURE_MARKER_NAME)
+    with open(marker, "w", encoding="ascii") as handle:
+        handle.write(str(int(time.time() * 1000)))
     out = tmp_path / "cap.wav"
     env = dict(os.environ, AUDIODRIVER="pulseaudio")
     # rec attaches before the tone is written: a daemon with the voicedrain loopback reads
@@ -140,3 +147,7 @@ def test_round_trip_fifo_to_recorder(tmp_path):
         writer.kill()  # SIGKILL: sox blocked in write() on a full pipe ignores SIGTERM
         writer.wait()
         _drain(fifo)
+        try:
+            os.unlink(marker)
+        except OSError:
+            pass

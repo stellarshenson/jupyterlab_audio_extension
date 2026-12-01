@@ -80,14 +80,15 @@ Output is coloured only for status - green OK, red missing, yellow warning - and
 
 ### What `install` does
 
-`install` runs four idempotent steps and re-runs safely. It provisions and configures, but **does not start the daemon** - that is left to `start`:
+`install` runs five idempotent steps and re-runs safely. It provisions and configures, but **does not start the daemon** - that is left to `start`:
 
 - **installs packages** - `apt-get update` then `apt-get install -y pulseaudio pulseaudio-utils sox libsox-fmt-pulse`; uses `sudo` when not already root (the password prompt passes straight through). conda is not used: the conda-forge `sox` ships without the pulseaudio I/O driver, so the recorder must be the Debian `sox` + `libsox-fmt-pulse` build. If apt is absent or fails, it prints exactly which packages to install another way
 - **provisions the runtime dir** - `sudo install -d` creates the sink's parent dir (`/run/voice` by default) owned by the Jupyter-server user, so `module-pipe-source` can create and recreate the FIFO there without sudo. `/run` can be tmpfs, so this dir can be gone after a restart and must be recreated each boot (see Durability)
 - **writes `client.conf`** - appends `default-server = unix:/tmp/pulse-lab/native` to `/etc/pulse/client.conf` if absent, so env-less clients (Claude's `rec`) find the daemon
 - **writes the Jupyter config line** - checks `~/.jupyter/jupyter_server_config.py` and, if no `c.AudioCapture.sink_path` is set, appends `c.AudioCapture.sink_path = "<sink>"` (restart the server to apply)
+- **installs the rec gate** - writes `/usr/local/bin/rec`, a `/bin/sh` shim that is first on `PATH` when `/usr/local/bin` precedes `/usr/bin`, refuses a PulseAudio recording while the capture heartbeat is missing or older than 500 ms and execs the real `rec` otherwise; a file already there that is not this gate is left untouched and the step fails
 
-When no step failed, it ends by telling you to run `start -d`; otherwise it prints `install failed` and exits 1. The only thing it leaves to the operator is `AUDIODRIVER=pulseaudio` in the shell that launches `claude` - that must live in the claude process itself. Run `validate` afterwards to confirm.
+When no step failed, it ends by telling you to run `start -d`; otherwise it prints `install failed` and exits 1. The only thing it leaves to the operator is `AUDIODRIVER=pulseaudio` in the shell that launches `claude` - that must live in the claude process itself. A shell that has already run `rec` may keep the old resolved path, so open a new shell before recording. Run `validate` afterwards to confirm.
 
 ## Prerequisites
 
@@ -170,6 +171,16 @@ sox /tmp/t.wav -n stat 2>&1 | grep -iE 'Maximum amplitude|RMS'
 
 - (1) must be 0; (2) silence ≈ Max 0.0004, real speech ≈ Max 0.2 (a ~500x jump)
 - both pass → `/voice` works; run `/voice tap` in a claude session launched with `AUDIODRIVER=pulseaudio`
+
+### Recording with the microphone off
+
+`install` writes `/usr/local/bin/rec`, a `/bin/sh` shim that is first on `PATH` when `/usr/local/bin` precedes `/usr/bin`, and the extension publishes a capture heartbeat in `<sink dir>/.capturing`: an epoch-millisecond stamp written atomically when a producer connects, refreshed at most every 100 ms while binary frames arrive, and removed when the active producer closes. With `AUDIODRIVER=pulseaudio`, a `rec` whose heartbeat is missing or older than 500 ms prints
+
+```
+rec: microphone capture is not running - enable the microphone in the JupyterLab status bar before recording
+```
+
+and exits 1 without opening the output; otherwise it execs the real `rec`, and `rec --version` and `rec --help` always pass through. Re-enabling the microphone in the status bar is the only action needed; after upgrading the extension, restart the JupyterLab server so the server extension loads the heartbeat code, then run `jupyterlab_audio install` once to place the gate.
 
 ## Operation
 

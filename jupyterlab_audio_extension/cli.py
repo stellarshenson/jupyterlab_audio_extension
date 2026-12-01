@@ -27,9 +27,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 
+from .sink import CAPTURE_MARKER_NAME
 from .speaker import SPEAKER_FIFO_NAME, STOP_MARKER_NAME
 
 DEFAULT_SINK_PATH = "/run/voice/pulseaudio.fifo"
@@ -47,6 +49,33 @@ APT_PACKAGES = ["pulseaudio", "pulseaudio-utils", "sox", "libsox-fmt-pulse"]
 
 PLAYER_ROUTE = "/jupyterlab-audio-extension/player"
 TOKEN_ENV = ("JUPYTERHUB_API_TOKEN", "JPY_API_TOKEN", "JUPYTER_TOKEN")
+
+# PATH-first rec gate: a /bin/sh shim that refuses a PulseAudio recording while the
+# extension's capture heartbeat is missing or older than REC_GATE_STALE_MS.
+REC_GATE_PATH = "/usr/local/bin/rec"
+REC_GATE_SENTINEL = "jupyterlab_audio rec gate"
+REC_GATE_STALE_MS = 500
+REC_GATE_TEMPLATE = """#!/bin/sh
+# jupyterlab_audio rec gate - written by `jupyterlab_audio install`; do not edit.
+# Refuses a PulseAudio recording while the capture heartbeat is missing or stale.
+REAL='{real}'
+MARKER='{marker}'
+case "$1" in
+  --version|--help|-h) exec "$REAL" "$@" ;;
+esac
+if [ "$AUDIODRIVER" = pulseaudio ]; then
+  stamp=$(cat "$MARKER" 2>/dev/null)
+  case "$stamp" in
+    ''|*[!0-9]*) stamp=0 ;;
+  esac
+  now=$(($(date +%s%N)/1000000))
+  if [ $((now - stamp)) -gt {stale} ]; then
+    echo 'rec: microphone capture is not running - enable the microphone in the JupyterLab status bar before recording' >&2
+    exit 1
+  fi
+fi
+exec "$REAL" "$@"
+"""
 
 # ------------------------------------------------------------------------------ colour
 
@@ -182,6 +211,43 @@ def _suspend_on_idle_loaded() -> bool:
     return "module-suspend-on-idle" in modules
 
 
+def _real_rec() -> str:
+    """The first executable rec on PATH whose realpath is not the gate itself."""
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = os.path.join(directory or ".", "rec")
+        if (
+            os.access(candidate, os.X_OK)
+            and os.path.realpath(candidate) != os.path.realpath(REC_GATE_PATH)
+        ):
+            return candidate
+    return ""
+
+
+def _render_rec_gate(sink: str, real: str) -> str:
+    """The gate script for this sink; it reads the marker beside the sink FIFO."""
+    marker = os.path.join(os.path.dirname(sink), CAPTURE_MARKER_NAME)
+    return REC_GATE_TEMPLATE.format(real=real, marker=marker, stale=REC_GATE_STALE_MS)
+
+
+def _is_our_gate(path: str) -> bool:
+    """True when the file at path is the rec gate this CLI writes."""
+    try:
+        with open(path, "rb") as handle:
+            return REC_GATE_SENTINEL.encode("ascii") in handle.read()
+    except OSError:
+        return False
+
+
+def _rec_gate_installed() -> bool:
+    """True when rec on PATH resolves to the gate this CLI installs."""
+    found = shutil.which("rec")
+    return (
+        bool(found)
+        and os.path.realpath(found) == os.path.realpath(REC_GATE_PATH)
+        and _is_our_gate(REC_GATE_PATH)
+    )
+
+
 def _start_pulse_and_source(sink: str, dry: bool) -> None:
     """Start the userspace PulseAudio daemon (if needed) and expose the pipe-source and the
     pipe-sink."""
@@ -302,6 +368,42 @@ def _install_packages(dry: bool) -> bool:
     return failed or rc != 0
 
 
+def _install_rec_gate(sink: str, dry: bool) -> int:
+    """Install the PATH-first rec gate; refuse to overwrite a file that is not ours."""
+    if not dry and os.path.exists(REC_GATE_PATH) and not _is_our_gate(REC_GATE_PATH):
+        print(
+            f"  {REC_GATE_PATH} exists and is not the audio rec gate - "
+            "refusing to overwrite it"
+        )
+        return 1
+
+    real = _real_rec()
+    if dry:
+        _run(["install", "-m", "0755", "<rec gate>", REC_GATE_PATH], dry=True, sudo=True)
+        return 0
+    if not real:
+        print("  no real rec on PATH to wrap - install sox (step 1) and run install again")
+        return 1
+
+    rendered = _render_rec_gate(sink, real)
+    fd, tmp = tempfile.mkstemp(prefix="rec-gate.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(rendered)
+        rc = _run(["install", "-m", "0755", tmp, REC_GATE_PATH], sudo=True)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    if rc == 0:
+        print(
+            "  a recording with the microphone off exits 1 instead of hanging "
+            "when /usr/local/bin precedes /usr/bin on PATH"
+        )
+    return rc
+
+
 def cmd_install(args) -> int:
     sink = args.sink_path
     sink_dir = os.path.dirname(sink) or "/"
@@ -342,6 +444,9 @@ def cmd_install(args) -> int:
     print(f"\n4) Point the extension at the sink in {cfg}")
     _write_sink_config(cfg, sink, dry)
 
+    print("\n5) Install the rec gate (refuses recordings while the microphone is off)")
+    failed |= _install_rec_gate(sink, dry) != 0
+
     if failed:
         print("\n" + _c("install failed - fix the errors above and run install again.", "red"))
         return 1
@@ -352,6 +457,10 @@ def cmd_install(args) -> int:
     print("  2) set the SoX driver in the shell that launches claude:")
     print("       bash:  export AUDIODRIVER=pulseaudio")
     print("       fish:  set -gx AUDIODRIVER pulseaudio")
+    print(
+        "  3) in a shell that has already run rec, open a new shell before\n"
+        "     recording - the shell may keep the old resolved rec path"
+    )
     print(
         "\nThen verify with:\n"
         "  jupyterlab_audio validate"
@@ -406,6 +515,8 @@ def _component_checks(sink: str, *, pin_server: bool = False) -> list:
          f'echo "default-server = unix:{PULSE_SOCKET}" | sudo tee -a {PULSE_CLIENT_CONF}'),
         ("AUDIODRIVER=pulseaudio in this env", os.environ.get("AUDIODRIVER") == "pulseaudio",
          "export AUDIODRIVER=pulseaudio  (must be set in the claude process)"),
+        ("rec gate first on PATH", _rec_gate_installed(),
+         "jupyterlab_audio install; keep /usr/local/bin before /usr/bin on PATH"),
     ]
 
 

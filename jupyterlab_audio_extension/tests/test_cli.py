@@ -55,6 +55,7 @@ def test_install_with_apt_get_exits_1_only_when_a_command_it_runs_fails(tmp_path
         cli, "_run", lambda cmd, **kw: 100 if failing and " ".join(cmd).startswith(failing) else 0
     )
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(cli, "_real_rec", lambda: "/usr/bin/rec")
     monkeypatch.setattr(cli, "_jupyter_server_config", lambda: str(tmp_path / "jupyter_server_config.py"))
     sink = str(tmp_path / "voice" / "pulseaudio.fifo")  # a missing directory, so install -d runs
 
@@ -65,6 +66,7 @@ def test_install_prints_done_only_when_no_step_failed(tmp_path, capsys, monkeypa
     # DEF-CLI-14: after a failed step install says it failed instead of 'Done.' and the next steps.
     monkeypatch.setattr(cli, "_COLOR", False)
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(cli, "_real_rec", lambda: "/usr/bin/rec")
     monkeypatch.setattr(cli, "_jupyter_server_config", lambda: str(tmp_path / "jupyter_server_config.py"))
     sink = str(tmp_path / "pulseaudio.fifo")
     failed = "install failed - fix the errors above and run install again"
@@ -87,6 +89,7 @@ def test_install_without_apt_get_fails_only_when_a_package_is_missing(
     # DEF-CLI-15: with no apt-get, install cannot add a missing package, so install fails.
     monkeypatch.setattr(cli, "_COLOR", False)
     monkeypatch.setattr(cli, "_run", lambda cmd, **kw: 0)
+    monkeypatch.setattr(cli, "_real_rec", lambda: "/usr/bin/rec")
     monkeypatch.setattr(
         cli.shutil, "which", lambda name: None if name == "apt-get" else "/usr/bin/" + name
     )
@@ -148,6 +151,7 @@ def test_validate_reports_missing_and_prints_config(capsys, monkeypatch):
 def test_validate_passes_when_everything_present(capsys, monkeypatch):
     monkeypatch.setattr(cli, "_COLOR", False)
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(cli, "_rec_gate_installed", lambda: True)
     monkeypatch.setattr(cli, "_sox_has_pulse", lambda: True)
     monkeypatch.setattr(cli.os.path, "isdir", lambda p: True)
     monkeypatch.setattr(cli, "_is_fifo", lambda p: True)
@@ -200,6 +204,7 @@ def test_validate_json_is_machine_readable(capsys, monkeypatch):
 
 def test_validate_json_all_present_exits_zero(capsys, monkeypatch):
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(cli, "_rec_gate_installed", lambda: True)
     monkeypatch.setattr(cli, "_sox_has_pulse", lambda: True)
     monkeypatch.setattr(cli.os.path, "isdir", lambda p: True)
     monkeypatch.setattr(cli, "_is_fifo", lambda p: True)
@@ -230,6 +235,7 @@ def _status_all_present(monkeypatch):
     """Every status row present, without running a command or querying a real daemon."""
     monkeypatch.setattr(cli, "_COLOR", False)
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(cli, "_rec_gate_installed", lambda: True)
     monkeypatch.setattr(cli, "_sox_has_pulse", lambda: True)
     monkeypatch.setattr(
         cli,
@@ -277,6 +283,7 @@ STATUS_ROWS = (
     "default sink is 'voiceout'",
     "default-server in client.conf",
     "AUDIODRIVER=pulseaudio in this env",
+    "rec gate first on PATH",
 )
 
 
@@ -417,6 +424,7 @@ def test_status_json_carries_the_same_rows_and_examples(capsys, monkeypatch):
         "default sink is 'voiceout'",
         "default-server in client.conf",
         "AUDIODRIVER=pulseaudio in this env",
+        "rec gate first on PATH",
     ]
     assert all(row["ok"] for row in data["checks"])
     assert "\x1b[" not in out
@@ -656,6 +664,7 @@ def test_start_clears_the_stop_marker_only_after_every_component_loaded(tmp_path
 def test_validate_reports_the_speaker_rows(capsys, monkeypatch):
     monkeypatch.setattr(cli, "_COLOR", False)
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(cli, "_rec_gate_installed", lambda: True)
     monkeypatch.setattr(cli, "_sox_has_pulse", lambda: True)
     monkeypatch.setattr(cli.os.path, "isdir", lambda p: True)
     monkeypatch.setattr(cli, "_is_fifo", lambda p: p != "/run/voice/speaker.fifo")
@@ -1323,7 +1332,7 @@ def test_cli_never_imports_the_player_and_never_names_paplay():
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             if node.level:
-                assert node.module == "speaker", node.module
+                assert node.module in ("sink", "speaker"), node.module
             else:
                 root = (node.module or "").split(".")[0]
                 assert root in sys.stdlib_module_names, root
@@ -1350,3 +1359,108 @@ def test_player_help_lists_every_action_with_an_example(capsys):
     play_help = " ".join(_help(capsys, "player", "play").split())
     assert "0.2 s" in play_help
     assert "earliest queued file" in play_help
+
+
+# --------------------------------------------------------------------------- rec gate
+
+
+def test_render_rec_gate_embeds_the_real_rec_the_marker_and_the_refusal(tmp_path):
+    sink = str(tmp_path / "pulseaudio.fifo")
+
+    script = cli._render_rec_gate(sink, "/usr/bin/rec")
+
+    assert script.startswith("#!/bin/sh")
+    assert cli.REC_GATE_SENTINEL in script
+    assert "REAL='/usr/bin/rec'" in script
+    assert f"MARKER='{tmp_path / '.capturing'}'" in script
+    assert "microphone capture is not running" in script
+    assert "exit 1" in script
+
+
+def test_install_dry_run_prints_the_rec_gate_install_line(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_COLOR", False)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(
+        cli, "_jupyter_server_config", lambda: str(tmp_path / "jupyter_server_config.py")
+    )
+
+    argv = ["install", "--dry-run", "--sink-path", str(tmp_path / "pulseaudio.fifo")]
+    assert cli.main(argv) == 0
+
+    out = capsys.readouterr().out
+    assert "5) Install the rec gate" in out
+    assert "install -m 0755" in out and "/usr/local/bin/rec" in out
+
+
+def test_install_refuses_to_overwrite_a_foreign_rec(tmp_path, capsys, monkeypatch):
+    gate = tmp_path / "rec"
+    binary = b"\x7fELF\x02\x01\x01\x00\xff\xfe"
+    gate.write_bytes(binary)
+    monkeypatch.setattr(cli, "REC_GATE_PATH", str(gate))
+    monkeypatch.setattr(cli, "_COLOR", False)
+    calls = []
+    monkeypatch.setattr(cli, "_run", lambda cmd, **kw: calls.append(cmd) or 0)
+
+    assert cli._install_rec_gate(str(tmp_path / "pulseaudio.fifo"), dry=False) == 1
+
+    assert gate.read_bytes() == binary
+    assert calls == []
+    assert "refusing to overwrite" in capsys.readouterr().out
+
+
+def test_rec_gate_installed_is_false_for_the_system_rec_and_true_for_the_gate(
+    tmp_path, monkeypatch
+):
+    gate = tmp_path / "rec"
+    monkeypatch.setattr(cli, "REC_GATE_PATH", str(gate))
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/rec")
+    assert cli._rec_gate_installed() is False
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: str(gate))
+    assert cli._rec_gate_installed() is False  # the path matches but the file is absent
+
+    gate.write_text("#!/bin/sh\necho not the gate\n")
+    assert cli._rec_gate_installed() is False  # the path matches but the content is foreign
+
+    gate.write_text(cli.REC_GATE_SENTINEL + "\n")
+    assert cli._rec_gate_installed() is True
+
+
+def test_validate_marks_a_missing_rec_gate(capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_COLOR", False)
+    monkeypatch.setattr(cli, "_rec_gate_installed", lambda: False)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(cli, "_sox_has_pulse", lambda: True)
+    monkeypatch.setattr(cli.os.path, "isdir", lambda p: True)
+    monkeypatch.setattr(cli, "_is_fifo", lambda p: True)
+    monkeypatch.setattr(cli, "_client_conf_has_default_server", lambda: True)
+    monkeypatch.setenv("AUDIODRIVER", "pulseaudio")
+
+    def fake_pactl(*args, **kwargs):
+        if args and args[0] == "info":
+            return 0, (
+                f"Default Source: {cli.SOURCE_NAME}\nDefault Sink: {cli.SPEAKER_SINK_NAME}\n"
+            )
+        return 0, (
+            f"1\t{cli.SOURCE_NAME}\tmodule-pipe-source.c\n"
+            f"2\t{cli.SPEAKER_SINK_NAME}\tmodule-pipe-sink.c\n"
+        )
+
+    monkeypatch.setattr(cli, "_pactl", fake_pactl)
+
+    assert cli.main(["validate"]) == 1
+
+    out = capsys.readouterr().out
+    assert "[MISS]  rec gate first on PATH" in out
+    assert "jupyterlab_audio install" in out
+
+
+def test_status_marks_a_missing_rec_gate_and_names_the_fix(capsys, monkeypatch):
+    _status_all_present(monkeypatch)
+    monkeypatch.setattr(cli, "_rec_gate_installed", lambda: False)
+
+    assert cli.main(["status"]) == 1
+
+    out = capsys.readouterr().out
+    assert "[MISS]  rec gate first on PATH" in out
+    assert "jupyterlab_audio install" in out

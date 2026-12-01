@@ -200,6 +200,135 @@ async def test_reader_never_gets_audio_from_before_it_attached(jp_ws_fetch, voic
         os.close(rfd)
 
 
+# -- capture heartbeat -----------------------------------------------------------------
+
+
+def _marker(voice_sink_path):
+    from jupyterlab_audio_extension.sink import CAPTURE_MARKER_NAME
+
+    return os.path.join(os.path.dirname(voice_sink_path), CAPTURE_MARKER_NAME)
+
+
+def _marker_stamp(voice_sink_path):
+    try:
+        with open(_marker(voice_sink_path), encoding="ascii") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+async def _wait_for(predicate, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        await asyncio.sleep(0.02)
+    return None
+
+
+async def test_opening_the_stream_creates_a_numeric_capture_heartbeat(
+    jp_ws_fetch, voice_sink_path
+):
+    ws = await jp_ws_fetch("jupyterlab-audio-extension", "stream")
+    try:
+        stamp = await _wait_for(lambda: _marker_stamp(voice_sink_path))
+        assert stamp is not None and stamp.isdigit()
+        assert abs(int(stamp) - int(time.time() * 1000)) < 60000
+    finally:
+        ws.close()
+
+
+async def test_a_binary_frame_refreshes_the_capture_heartbeat(jp_ws_fetch, voice_sink_path):
+    ws = await jp_ws_fetch("jupyterlab-audio-extension", "stream")
+    try:
+        first = await _wait_for(lambda: _marker_stamp(voice_sink_path))
+        assert first is not None
+        await asyncio.sleep(0.15)  # past the 100 ms write throttle
+
+        def refreshed():
+            stamp = _marker_stamp(voice_sink_path)
+            return stamp if stamp not in (None, first) else None
+
+        await ws.write_message(b"\x00" * 640, binary=True)
+        stamp = await _wait_for(refreshed)
+        assert stamp is not None and int(stamp) > int(first)
+    finally:
+        ws.close()
+
+
+async def test_a_text_message_does_not_refresh_the_capture_heartbeat(
+    jp_ws_fetch, voice_sink_path
+):
+    ws = await jp_ws_fetch("jupyterlab-audio-extension", "stream")
+    try:
+        first = await _wait_for(lambda: _marker_stamp(voice_sink_path))
+        assert first is not None
+        await asyncio.sleep(0.15)
+        await ws.write_message("not audio")
+        await asyncio.sleep(0.25)
+        assert _marker_stamp(voice_sink_path) == first
+    finally:
+        ws.close()
+
+
+async def test_closing_the_active_producer_removes_the_capture_heartbeat(
+    jp_ws_fetch, voice_sink_path
+):
+    ws = await jp_ws_fetch("jupyterlab-audio-extension", "stream")
+    assert await _wait_for(lambda: _marker_stamp(voice_sink_path))
+    ws.close()
+    assert await _wait_for(lambda: _marker_stamp(voice_sink_path) is None)
+
+
+async def test_a_superseded_producer_does_not_clear_the_new_producers_heartbeat(
+    jp_ws_fetch, voice_sink_path
+):
+    first = await jp_ws_fetch("jupyterlab-audio-extension", "stream")
+    second = await jp_ws_fetch("jupyterlab-audio-extension", "stream")
+    try:
+        # The takeover closes the first producer; its close must not clear the marker.
+        assert await asyncio.wait_for(first.read_message(), 5) is None
+        assert await _wait_for(lambda: _marker_stamp(voice_sink_path) is not None)
+        second.close()
+        assert await _wait_for(lambda: _marker_stamp(voice_sink_path) is None)
+    finally:
+        first.close()
+        second.close()
+
+
+def test_the_capture_heartbeat_is_renamed_into_place_atomically(tmp_path, monkeypatch):
+    # The rec gate reads the marker path while the stamp is written, so a partial stamp must
+    # never be visible there: the write goes to <marker>.tmp and is renamed in one step.
+    from jupyterlab_audio_extension import routes
+
+    fifo = str(tmp_path / "pulseaudio.fifo")
+
+    class Sink:
+        path = fifo
+
+    handler = routes.AudioCaptureWebSocketHandler.__new__(
+        routes.AudioCaptureWebSocketHandler
+    )
+    handler._sink = Sink
+    handler._last_mark = 0.0
+
+    replaced = []
+    original_replace = os.replace
+
+    def recording_replace(src, dst):
+        replaced.append((src, dst))
+        original_replace(src, dst)
+
+    monkeypatch.setattr(routes.os, "replace", recording_replace)
+    handler._mark_capture()
+
+    marker = _marker(fifo)
+    assert replaced == [(marker + ".tmp", marker)]
+    stamp = _marker_stamp(fifo)
+    assert stamp is not None and stamp.isdigit()
+
+
 # -- speaker path ----------------------------------------------------------------------
 
 

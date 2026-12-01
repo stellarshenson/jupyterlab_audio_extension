@@ -28,6 +28,10 @@ import threading
 # enough that a never-attached reader cannot grow memory without limit.
 DEFAULT_MAX_QUEUED_FRAMES = 256
 
+# Capture heartbeat beside the sink FIFO: an epoch-millisecond stamp the rec gate reads,
+# refreshed while binary frames arrive; it holds a timestamp, never audio (C5).
+CAPTURE_MARKER_NAME = ".capturing"
+
 
 class FifoSink:
     """Owns a FIFO and writes PCM frames to it from a background thread."""

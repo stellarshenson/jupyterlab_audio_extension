@@ -10,6 +10,7 @@ token auth.
 import functools
 import os
 import stat
+import time
 
 import tornado.web
 from jupyter_server.auth.decorator import ws_authenticated
@@ -20,11 +21,15 @@ from tornado.ioloop import IOLoop
 from tornado.routing import PathMatches, RuleRouter
 from tornado.websocket import WebSocketClosedError, WebSocketHandler
 
+from .sink import CAPTURE_MARKER_NAME
 from .speaker import STOP_MARKER_NAME
 
 # Close code sent to a producer that a newer connection replaced (D3). The frontend stops
 # capture on it instead of reconnecting, so two tabs never take the stream back and forth.
 SUPERSEDED_CLOSE_CODE = 4001
+
+# Marker writes are throttled: the rec gate treats a stamp older than 500 ms as capture off.
+CAPTURE_MARK_MS = 100
 
 # Close code (Going Away) sent to every connection when the extension unloads or loads
 # again; the frontend reconnects on it, so tabs move to the new handlers.
@@ -50,6 +55,34 @@ class AudioCaptureWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHand
 
     def initialize(self, sink=None):
         self._sink = sink
+        self._last_mark = 0.0
+
+    def _marker_path(self):
+        return os.path.join(os.path.dirname(self._sink.path), CAPTURE_MARKER_NAME)
+
+    def _mark_capture(self):
+        """Publish a fresh capture heartbeat, at most once per CAPTURE_MARK_MS."""
+        if self._sink is None:
+            return
+        now = time.monotonic() * 1000
+        if now - self._last_mark < CAPTURE_MARK_MS:
+            return
+        self._last_mark = now
+        marker = self._marker_path()
+        try:
+            with open(marker + ".tmp", "w", encoding="ascii") as handle:
+                handle.write(str(int(time.time() * 1000)))
+            os.replace(marker + ".tmp", marker)
+        except OSError:
+            pass
+
+    def _clear_capture(self):
+        if self._sink is None:
+            return
+        try:
+            os.unlink(self._marker_path())
+        except OSError:
+            pass
 
     def set_default_headers(self):
         """Undo JupyterHandler's default headers, which are meaningless for websockets."""
@@ -67,6 +100,8 @@ class AudioCaptureWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHand
             except Exception:  # noqa: BLE001 - never let a stale socket block the new one
                 pass
         AudioCaptureWebSocketHandler._active = self
+        # A just-enabled microphone is recordable before the first binary frame arrives.
+        self._mark_capture()
         self.settings[CONNECTIONS_KEY].add(self)
         # super().open() starts the keep-alive ping-pong loop (WebSocketMixin).
         super().open()
@@ -76,10 +111,12 @@ class AudioCaptureWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHand
         # Only binary PCM frames are expected (B4); ignore any text message.
         if isinstance(message, (bytes, bytearray, memoryview)) and self._sink is not None:
             self._sink.write(bytes(message))
+            self._mark_capture()
 
     def on_close(self):
         if AudioCaptureWebSocketHandler._active is self:
             AudioCaptureWebSocketHandler._active = None
+            self._clear_capture()
         self.settings[CONNECTIONS_KEY].discard(self)
         self.log.info("audio-capture: producer disconnected")
 

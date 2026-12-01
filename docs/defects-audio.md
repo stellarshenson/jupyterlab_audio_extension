@@ -300,3 +300,18 @@ The Audio Settings main-area tab, its cards and its controls
   - root-cause: 2026-11-26T07:35:50Z @kj JupyterLab's switch.css sets .jp-switch:hover background-color to var(--jp-layout-color2); the page set no override
   - log: 2026-11-26T07:35:50Z @kj added
   - log: 2026-11-26T07:35:56Z @kj closed: fixed; reason: the evidence must cite every gate the fix was accepted on: build, Jest counts, lint, Galata counts and the run 1 flake, the hover assertion result
+
+## Virtual source recording `REC`
+
+Recording from the voicein virtual source with SoX rec while the browser capture is on or off
+
+- log: 2026-12-01T21:23:10Z @kj category created
+
+- [x] `DEF-REC-27-REC-HANG` **rec hangs when the microphone is not enabled** - MAJOR; with the microphone not enabled, rec sound.wav starts and never returns, and the file receives no audio; it should fail with an exit code instead of hanging
+  - evidence: gates.json: pytest exit 0 - 172 passed, 0 failed, 0 skipped; test_rec_gate.py 4 of 4 passed run separately: test_rec_refused_without_capture, test_rec_refused_with_a_stale_marker, test_rec_records_with_capture_on, test_rec_probe_passes_with_capture_off; test_routes.py 43, test_cli.py 101, test_boundary.py 4; jest exit 0 - 8 suites passed of 8, 95 tests passed of 95; lint exit 0 - stylelint, prettier:check and eslint clean, 0 errors, 0 warnings; log /home/lab/workspace/private/jupyterlab/jupyterlab_audio_extension/tmp/workflows/rec-hang/impl/logs/gates-pytest.log
+  - repro: with the capture off, run rec sound.wav; the command hangs and the file gains no audio
+  - test-tags: FUNCTIONAL
+  - root-cause: 2026-12-01T21:56:47Z @kj no daemon-side state fails a recording: unloading voicein falls back to a monitor that records silence with exit 0, suspending it blocks the recorder, a keeper writer records silence, and only a down daemon fails, which kills playback; the recorder itself must refuse (measured: T1 unload 2.067 s exit 0, 64044 bytes, amplitude 0.000000; T3 idle suspension 2.081 s exit 0 silent; T4 manual suspend SIGKILL at 5.007 s, 0 bytes; K3 keeper writer 2.064 s exit 0, amplitude 0.000000; D daemon down exit 2 in 11 ms)
+  - log: 2026-12-01T21:23:10Z @kj added
+  - log: 2026-12-01T21:56:47Z @kj root-cause updated "2026-12-01T21:23:10Z @kj cause unknown; reproduce against a sandboxed PulseAudio daemon first" -> "no daemon-side state fails a recording: unloading voicein falls back to a monitor that records silence with exit 0, suspending it blocks the recorder, a keeper writer records silence, and only a down daemon fails, which kills playback; the recorder itself must refuse (measured: T1 unload 2.067 s exit 0, 64044 bytes, amplitude 0.000000; T3 idle suspension 2.081 s exit 0 silent; T4 manual suspend SIGKILL at 5.007 s, 0 bytes; K3 keeper writer 2.064 s exit 0, amplitude 0.000000; D daemon down exit 2 in 11 ms)"; reason: replace the unknown-cause placeholder with the measured mechanism
+  - log: 2026-12-01T21:56:49Z @kj closed; reason: close DEF-REC-27-REC-HANG on the rec-hang gates.json acceptance run
