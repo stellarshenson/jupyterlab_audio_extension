@@ -41,7 +41,7 @@ jobs:
       run: |
         set -eux
         sudo apt-get update
-        sudo apt-get install -y pulseaudio pulseaudio-utils
+        sudo apt-get install -y pulseaudio pulseaudio-utils sox libsox-fmt-pulse
 
     - name: Build the extension
       run: |

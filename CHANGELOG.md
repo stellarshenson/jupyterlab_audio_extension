@@ -2,6 +2,12 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [1.0.62] - 2026-12-02
+
+### Changed
+
+- CI installs SoX (`sox` and `libsox-fmt-pulse`) in the build job, so the four rec-gate tests run on the runner instead of skipping; no package content changed
+
 ## [1.0.61] - 2026-12-02
 
 ### Added
