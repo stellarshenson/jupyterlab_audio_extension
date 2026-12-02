@@ -2,6 +2,24 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [1.0.64] - 2026-12-02
+
+### Added
+
+- `jupyterlab_audio install` writes a managed `[options]` block with `default-server` and `default-source = voicein` into the invoking user's `~/.config/pulse/client.conf`; the block is written first and preserved pin lines are commented out; it also removes an old `/usr/local/bin/rec` gate that carries its sentinel
+- `jupyterlab_audio start -d` runs a source guardian that loads `module-pipe-source voicein`, the `voicedrain` null sink and one loopback while the capture heartbeat is fresh and unloads them when it is stale; `status` and `validate` report guardian liveness and the default-source pin
+
+### Changed
+
+- With the microphone off the capture source is absent, so `rec`, `parec` and `sox -d` exit non-zero with `No such entity` instead of blocking; with the microphone on the same readers record
+- The README, the enable guide and the shipped skill describe the pin, the source lifecycle and recovery with `jupyterlab_audio start -d` when the guardian is not running
+- The PATH-first `rec` gate from 1.0.61 is removed, and `make test` no longer drives the live audio bridge
+
+### Fixed
+
+- Recording with the microphone off no longer hangs or leaves a 0-byte file (DEF-REC-27-REC-HANG)
+- The integration tests run against an isolated daemon and a temporary sink instead of `/run/voice` (DEF-TEST-28-LIVE-BRIDGE)
+
 ## [1.0.62] - 2026-12-02
 
 ### Changed

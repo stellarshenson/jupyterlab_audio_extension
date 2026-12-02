@@ -28,7 +28,8 @@ from .speaker import STOP_MARKER_NAME
 # capture on it instead of reconnecting, so two tabs never take the stream back and forth.
 SUPERSEDED_CLOSE_CODE = 4001
 
-# Marker writes are throttled: the rec gate treats a stamp older than 500 ms as capture off.
+# Marker writes are throttled: the source guardian treats a stamp older than 500 ms as
+# capture off.
 CAPTURE_MARK_MS = 100
 
 # Close code (Going Away) sent to every connection when the extension unloads or loads

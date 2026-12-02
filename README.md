@@ -17,7 +17,7 @@ The container has no capture device; the browser does. This extension bridges th
 - **Capture** - a microphone toggle in the status bar calls `getUserMedia`; the AudioContext resamples to 16 kHz; an AudioWorklet downmixes to mono and encodes signed 16-bit little-endian PCM off the UI thread
 - **Transport** - 20 ms PCM frames (640 bytes) are sent as binary websocket messages to `…/jupyterlab-audio-extension/stream`, which lives under the Jupyter base URL and inherits Jupyter token auth - no new port is opened
 - **Sink** - the server handler writes each frame, in order, to a FIFO (default `/run/voice/pulseaudio.fifo`); the PulseAudio reader creates the pipe (`module-pipe-source` refuses a pre-existing one), so the handler attaches as writer, waits for the pipe to appear, and tolerates a not-yet-attached reader without blocking the server
-- **Recording gate** - `jupyterlab_audio install` writes a small `rec` shim to `/usr/local/bin/rec`; when `/usr/local/bin` precedes `/usr/bin` on `PATH`, the shim runs first and exits 1 with `rec: microphone capture is not running - enable the microphone in the JupyterLab status bar before recording` when the capture heartbeat beside the sink FIFO is absent or older than 500 ms, so a recording with the microphone off fails at once instead of hanging
+- **Capture source lifecycle** - `jupyterlab_audio start` runs a source guardian that loads the PulseAudio pipe-source `voicein` (which creates the FIFO) while a tab captures, and unloads it when capture stops; `jupyterlab_audio install` pins every reader's default source to `voicein` in `~/.config/pulse/client.conf`, so with the microphone off `rec`, `parec` and `sox -d` fail at once with `No such entity` instead of hanging or recording a silent monitor. There is no `rec` wrapper
 - **Speaker** - a program in the container that plays to the default PulseAudio sink (`voiceout`, a `module-pipe-sink`) writes s16le, 48 kHz, stereo PCM to `speaker.fifo` in the directory of the sink FIFO (default `/run/voice/speaker.fifo`); a server thread reads it and sends it as binary websocket messages to `…/jupyterlab-audio-extension/speaker`, under the same token auth; an AudioWorklet in each open JupyterLab tab plays it. While no tab listens, the server discards what it reads, so a tab hears live audio only
 
 Chain: browser mic → AudioWorklet (16 kHz mono s16le) → websocket → server handler → FIFO → (PulseAudio + SoX, out of scope) → terminal app.
@@ -37,6 +37,8 @@ Speaker chain: program in the container → (PulseAudio `voiceout`, out of scope
 ```bash
 pip install jupyterlab-audio-extension
 ```
+
+After upgrading the package, restart the Jupyter server, run `jupyterlab_audio install` once - it writes the user `client.conf` pin and removes a rec gate an older version installed - then run `jupyterlab_audio start -d`. After install removes the old gate, open a new shell if this one ran `rec` before the upgrade.
 
 ## Upgrade from 1.1.8
 
@@ -59,10 +61,10 @@ Restart the Jupyter server, then hard-reload every open tab.
 
 ```bash
 jupyterlab_audio install    # apt packages + /run/voice dir + client.conf + Jupyter config line (does NOT start the daemon)
-jupyterlab_audio start -d   # start the PulseAudio daemon + pipe-source + voicedrain loopback that keeps it reading + voiceout pipe-sink as the default sink (run after install and each restart)
+jupyterlab_audio start -d   # start the PulseAudio daemon + voiceout pipe-sink as the default sink + the source guardian, which loads voicein only while a tab captures (run after install and each restart)
 jupyterlab_audio validate   # check every component, print what to fix (--json for machine output)
 jupyterlab_audio status     # read-only report: distribution, software with apt and conda examples, bridge rows (--json for machine output)
-jupyterlab_audio stop       # kill the PulseAudio daemon
+jupyterlab_audio stop       # stop the source guardian and kill the PulseAudio daemon
 ```
 
 See [docs/jupyterlab-enable-claude-voice.md](docs/jupyterlab-enable-claude-voice.md) for the full setup and troubleshooting.

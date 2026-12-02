@@ -53,10 +53,10 @@ Routes a browser microphone into a sealed JupyterLab container so Claude Code `/
 The extension ships an operator CLI that performs and verifies all the plumbing below. The extension itself never touches PulseAudio or SoX (acceptance group F); the CLI is a separate tool you run by hand.
 
 ```bash
-# one-time: install stack + provision /run/voice + write client.conf + the Jupyter config line (does NOT start the daemon)
+# one-time: install stack + provision /run/voice + pin both client.conf files + the Jupyter config line, remove an old rec gate (does NOT start the daemon)
 jupyterlab_audio install
 
-# start the daemon + source + speaker sink (detached); run this after install and after every restart
+# start the daemon + speaker sink + source guardian (detached); run this after install and after every restart
 jupyterlab_audio start -d
 
 # check every component and print how to fix whatever is missing
@@ -65,15 +65,15 @@ jupyterlab_audio validate
 # read-only report: distribution, software with apt and conda examples, bridge rows
 jupyterlab_audio status
 
-# kill the daemon
+# stop the source guardian and kill the daemon
 jupyterlab_audio stop
 ```
 
-- `install` - one-time provisioning (detailed below); installs via apt only, creates the lab-owned `/run/voice` dir, and writes both config files; **does not start the daemon**
-- `start` - starts the daemon + loads + defaults the `voicein` source (step 4 below), which creates the FIFO, and the `voiceout` sink (see Speaker); `-d`/`--detached` returns immediately; run it after `install` and after every container restart
-- `validate` - checks every component, prints fixes plus the `c.AudioCapture.sink_path` line and the `AUDIODRIVER=pulseaudio` export; the `voicein` source reads green only when its FIFO exists and is a real FIFO; exits `0` when all present, `1` when anything is missing; add `--json` for a machine-readable report (no colour)
-- `status` - one read-only report that changes nothing: the installed distribution and its version, the required software (pulseaudio, pulseaudio-utils, sox, the SoX PulseAudio driver) with an example apt and conda command for each missing package, the runtime dir, both FIFOs, the daemon, the `voicein` source and `voiceout` sink with their defaults, `default-server` in `client.conf` and `AUDIODRIVER`; conda-forge SoX lacks the PulseAudio driver, so the apt build is required; exits `0` when every row is present, `1` otherwise; add `--json` for the same report as JSON (no colour)
-- `stop` - kills the userspace daemon (`pulseaudio --kill`)
+- `install` - one-time provisioning (detailed below); installs via apt only, creates the lab-owned `/run/voice` dir, writes the system `/etc/pulse/client.conf` default-server and the two-line user `~/.config/pulse/client.conf` block, and removes the rec gate an older version installed; **does not start the daemon**
+- `start` - starts the daemon and the `voiceout` speaker sink (see Speaker), then starts the source guardian; the guardian loads `voicein` (step 4 below), which creates the FIFO, only while a tab captures, and removes it when capture stops; `-d`/`--detached` returns immediately; run it after `install` and after every container restart
+- `validate` - checks every component, prints fixes plus the `c.AudioCapture.sink_path` line and the `AUDIODRIVER=pulseaudio` export; the `voicein` rows are capture-aware: while no capture runs, the source must be absent and the default source must not be `voicein`; a FIFO left behind by a killed daemon is tolerated, its row stays green, and the guardian removes it when capture next starts; while a tab captures, the source must be loaded with a real FIFO and be the default; exits `0` when all present, `1` when anything is missing; add `--json` for a machine-readable report (no colour)
+- `status` - one read-only report that changes nothing: the installed distribution and its version, the required software (pulseaudio, pulseaudio-utils, sox, the SoX PulseAudio driver) with an example apt and conda command for each missing package, the runtime dir, both FIFOs, the daemon, the source guardian, the capture-aware `voicein` source and default source, the `voiceout` sink with its default, `default-server` in `client.conf`, the `default-source` pin and `AUDIODRIVER`; conda-forge SoX lacks the PulseAudio driver, so the apt build is required; exits `0` when every row is present, `1` otherwise; add `--json` for the same report as JSON (no colour)
+- `stop` - stops the source guardian, then kills the userspace daemon (`pulseaudio --kill`)
 - `--sink-path PATH` - overrides the FIFO path on `install`/`validate`/`status`/`start` (default `/run/voice/pulseaudio.fifo`)
 
 Output is coloured only for status - green OK, red missing, yellow warning - and only when stdout is an interactive terminal (`NO_COLOR` and `--json` disable it).
@@ -84,11 +84,12 @@ Output is coloured only for status - green OK, red missing, yellow warning - and
 
 - **installs packages** - `apt-get update` then `apt-get install -y pulseaudio pulseaudio-utils sox libsox-fmt-pulse`; uses `sudo` when not already root (the password prompt passes straight through). conda is not used: the conda-forge `sox` ships without the pulseaudio I/O driver, so the recorder must be the Debian `sox` + `libsox-fmt-pulse` build. If apt is absent or fails, it prints exactly which packages to install another way
 - **provisions the runtime dir** - `sudo install -d` creates the sink's parent dir (`/run/voice` by default) owned by the Jupyter-server user, so `module-pipe-source` can create and recreate the FIFO there without sudo. `/run` can be tmpfs, so this dir can be gone after a restart and must be recreated each boot (see Durability)
-- **writes `client.conf`** - appends `default-server = unix:/tmp/pulse-lab/native` to `/etc/pulse/client.conf` if absent, so env-less clients (Claude's `rec`) find the daemon
+- **writes the system `client.conf`** - appends `default-server = unix:/tmp/pulse-lab/native` to `/etc/pulse/client.conf` if absent, so env-less clients find the daemon
+- **writes the user `client.conf` pin** - writes a managed block to `~/.config/pulse/client.conf` holding `[options]` with both `default-server = unix:/tmp/pulse-lab/native` and `default-source = voicein`. Both lines are required: libpulse parses exactly one client.conf, and the user file shadows `/etc/pulse/client.conf`, so a block carrying only `default-source` would lose the server. The block is written first, a preserved `default-server` or `default-source` line is commented out so it cannot override the pin, and the block is replaced on every run
 - **writes the Jupyter config line** - checks `~/.jupyter/jupyter_server_config.py` and, if no `c.AudioCapture.sink_path` is set, appends `c.AudioCapture.sink_path = "<sink>"` (restart the server to apply)
-- **installs the rec gate** - writes `/usr/local/bin/rec`, a `/bin/sh` shim that is first on `PATH` when `/usr/local/bin` precedes `/usr/bin`, refuses a PulseAudio recording while the capture heartbeat is missing or older than 500 ms and execs the real `rec` otherwise; a file already there that is not this gate is left untouched and the step fails
+- **removes the old rec gate** - deletes `/usr/local/bin/rec` only when its sentinel matches the rec gate an older version installed; a foreign file there is left in place and the step fails. There is no rec wrapper any more
 
-When no step failed, it ends by telling you to run `start -d`; otherwise it prints `install failed` and exits 1. The only thing it leaves to the operator is `AUDIODRIVER=pulseaudio` in the shell that launches `claude` - that must live in the claude process itself. A shell that has already run `rec` may keep the old resolved path, so open a new shell before recording. Run `validate` afterwards to confirm.
+When no step failed, it ends by telling you to run `start -d`; otherwise it prints `install failed` and exits 1. The only thing it leaves to the operator is `AUDIODRIVER=pulseaudio` in the shell that launches `claude` - that must live in the claude process itself. Run `validate` afterwards to confirm. After install removes the old gate, open a new shell if this one ran `rec` before the upgrade.
 
 ## Prerequisites
 
@@ -124,7 +125,9 @@ sudo apt-get install -y pulseaudio pulseaudio-utils sox libsox-fmt-pulse
 - SoX needs the `pulseaudio` driver (`sox -h | grep -iA1 'AUDIO DEVICE DRIVERS'`); on Debian it comes from `libsox-fmt-pulse`
 - conda is deliberately not used - the conda-forge `sox` build omits the pulseaudio driver, so installing it would only shadow a pulse-capable system sox on PATH
 
-### 4. Start the userspace daemon + source - CLI: `start`
+### 4. Start the daemon, then let the guardian load the source - CLI: `start`
+
+`start` starts the daemon and the speaker sink; the source guardian it spawns runs the four `pactl` commands below itself when a tab starts capturing:
 
 ```bash
 export PULSE_RUNTIME_PATH=/tmp/pulse-lab
@@ -139,16 +142,20 @@ pactl load-module module-loopback source=voicein sink=voicedrain
 pactl set-default-source voicein
 ```
 
+- the daemon commands are `start`'s job; the four `pactl` lines are the guardian's load transition, run only while the capture heartbeat is fresh
 - `-n` skips the default config so the daemon does not scan for non-existent sound cards
-- `module-pipe-source` creates `/run/voice/pulseaudio.fifo` itself - it must not pre-exist (the module refuses an existing FIFO with "Module initialization failed"), and `/run/voice` must already exist and be writable by this user (step 2)
+- `module-pipe-source` creates `/run/voice/pulseaudio.fifo` itself - it must not pre-exist (the module refuses an existing FIFO with "Module initialization failed"), the guardian removes a FIFO a killed daemon left behind before loading, and `/run/voice` must already exist and be writable by this user (step 2)
 - the loopback into the `voicedrain` null sink keeps `voicein` reading the FIFO while nothing records, so no old audio waits for the next `/voice` recording
-- verify: `pactl list short sources` shows `voicein … s16le 1ch 16000Hz`; `pactl info | grep 'Default Source'` shows `voicein`
+- when capture stops, the guardian unloads every loopback naming `voicein`, then the pipe-source, which deletes its FIFO; `voicedrain` stays loaded
+- verify while capture runs: `pactl list short sources` shows `voicein … s16le 1ch 16000Hz`; `pactl info | grep 'Default Source'` shows `voicein`. While no capture runs, no source named `voicein` exists and the default source is the speaker monitor
 - load the pipe-source with `pactl` after the daemon is up - an inline `--load=module-pipe-source …` with spaces is silently dropped by argument parsing
 
-### 5. Make the daemon discoverable env-less - CLI: `install`
+### 5. Make the daemon discoverable and pin the source - CLI: `install`
 
 - `/voice` runs in a separate `claude` process with no `PULSE_*` env, so set a system-wide default server: `echo "default-server = unix:/tmp/pulse-lab/native" | sudo tee -a /etc/pulse/client.conf`
-- verify env-less: `env -u PULSE_RUNTIME_PATH -u PULSE_SERVER -u XDG_RUNTIME_DIR pactl info` → `Server String: unix:/tmp/pulse-lab/native`, `Default Source: voicein`
+- `install` also writes the user `~/.config/pulse/client.conf` block with both `default-server = unix:/tmp/pulse-lab/native` and `default-source = voicein`. libpulse parses exactly one client.conf, and the user file shadows `/etc/pulse/client.conf`, so the block must carry both lines
+- verify env-less: `env -u PULSE_RUNTIME_PATH -u PULSE_SERVER -u XDG_RUNTIME_DIR pactl info` → `Server String: unix:/tmp/pulse-lab/native`. While nothing captures, the server default source is the speaker monitor, not `voicein`: the pin changes what a reader's `default` resolves to, not the server default
+- while a tab captures, the guardian's `set-default-source voicein` makes `voicein` the server default, and SoX with `AUDIODRIVER=pulseaudio` records it
 
 ### 6. Export `AUDIODRIVER` for the claude process - operator step, no CLI
 
@@ -174,13 +181,16 @@ sox /tmp/t.wav -n stat 2>&1 | grep -iE 'Maximum amplitude|RMS'
 
 ### Recording with the microphone off
 
-`install` writes `/usr/local/bin/rec`, a `/bin/sh` shim that is first on `PATH` when `/usr/local/bin` precedes `/usr/bin`, and the extension publishes a capture heartbeat in `<sink dir>/.capturing`: an epoch-millisecond stamp written atomically when a producer connects, refreshed at most every 100 ms while binary frames arrive, and removed when the active producer closes. With `AUDIODRIVER=pulseaudio`, a `rec` whose heartbeat is missing or older than 500 ms prints
+The extension publishes a capture heartbeat in `<sink dir>/.capturing`: an epoch-millisecond stamp written atomically when a producer connects, refreshed at most every 100 ms while binary frames arrive, and removed when the active producer closes. `jupyterlab_audio start` runs a source guardian that polls the heartbeat every 100 ms and treats it as fresh while it is at most 500 ms old.
 
-```
-rec: microphone capture is not running - enable the microphone in the JupyterLab status bar before recording
-```
+- at rest (no capture, heartbeat missing or stale) no source named `voicein` exists: the guardian unloaded it and `module-pipe-source` deleted the FIFO. The server default source cannot be absent while the speaker sink exists, so it falls back to that sink's monitor (`voiceout.monitor`)
+- the user `client.conf` pins `default-source = voicein`, so a reader that opens `default` cannot fall back to the monitor. With no capture running: `rec` exits 2, `parec` exits 1 and `sox -d` exits 2, each with `No such entity` in 6-11 ms; `rec` and `sox` leave no output file and `parec` writes 0 bytes
+- capture on: the tab's first frame writes the heartbeat; the guardian's next poll (at most 100 ms) loads `voicein` and makes it the default. Measured: `voicein` visible 30-122 ms after the heartbeat starts (bound 0.25 s)
+- capture off: the tab deletes the heartbeat; the guardian unloads the loopback, then the pipe-source. Measured: gone 50-120 ms after deletion (bound 0.7 s); after a crash that only stops refreshing the stamp, gone at most about 0.7 s after the last write (500 ms stale plus one poll)
+- a reader started while capture is off fails at once and must be started again after the microphone is enabled; a reader already recording when capture stops can be moved to a monitor by the server, and a later read fails
+- there is no `rec` wrapper: `install` removes `/usr/local/bin/rec` when an older version wrote it, and the readers above are the stock `/usr/bin/rec`, `parec` and `sox`
 
-and exits 1 without opening the output; otherwise it execs the real `rec`, and `rec --version` and `rec --help` always pass through. Re-enabling the microphone in the status bar is the only action needed; after upgrading the extension, restart the JupyterLab server so the server extension loads the heartbeat code, then run `jupyterlab_audio install` once to place the gate.
+After upgrading the package, restart the Jupyter server, run `jupyterlab_audio install` once - it writes the user `client.conf` pin and removes a rec gate an older version installed - then run `jupyterlab_audio start -d`. After install removes the old gate, open a new shell if this one ran `rec` before the upgrade.
 
 ## Operation
 
@@ -193,7 +203,7 @@ and exits 1 without opening the output; otherwise it execs the real `rec`, and `
 
 Every open JupyterLab browser tab is also the container's speaker. Playback is always on, with no on/off control and no setting. Sound plays as soon as it arrives in a browser that allows sound without a gesture (Chrome with the autoplay policy no-user-gesture-required), and in any browser after any click or key press anywhere in the tab, panels and frames included. In a browser that blocks autoplay, a tab nobody has clicked or typed in since it loaded may stay silent; sound sent more than 0.5 s before the first click or key press is dropped.
 
-- `start` also loads `module-pipe-sink` `voiceout` with `file=<directory of the sink path>/speaker.fifo format=s16le rate=48000 channels=2 use_system_clock_for_timing=yes`, sets it as the default sink, moves the `voicein` loopback back to `voicedrain`, and loads `module-suspend-on-idle`, so `voiceout` writes nothing from about 5 s after the last sound
+- `start` also loads `module-pipe-sink` `voiceout` with `file=<directory of the sink path>/speaker.fifo format=s16le rate=48000 channels=2 use_system_clock_for_timing=yes`, sets it as the default sink, and loads `module-suspend-on-idle`, so `voiceout` writes nothing from about 5 s after the last sound; the `voicein` loopback into `voicedrain` belongs to the guardian and exists only while capture runs
 - the server extension reads `speaker.fifo` (default `/run/voice/speaker.fifo`) and sends the audio to every open JupyterLab tab over `…/jupyterlab-audio-extension/speaker`; opening another tab stops none of them
 - test: click once in the tab, then queue two files from a path inside the Jupyter root: `jupyterlab_audio player play a.wav` then `jupyterlab_audio player play b.wav`; b waits and starts when a ends, while `jupyterlab_audio player play c.wav --now` mixes c with the file already playing; each is heard in the tab
 - verify: `validate` reports the speaker FIFO, `voiceout` loaded and `voiceout` as the default sink; `pactl info | grep 'Default Sink'` shows `voiceout`
@@ -202,33 +212,35 @@ Every open JupyterLab browser tab is also the container's speaker. Playback is a
 
 ## Durability
 
-Runtime state is live-only: the daemon, the FIFO, the `/run/voice` dir, the packages. The `client.conf` and Jupyter config lines persist (they live on disk), the daemon is a process and `/run` can be tmpfs, so treat all of these as lost at boot; where `/run` persists, `start` removes the FIFO the killed daemon left behind. Persist with a start hook that each boot:
+Runtime state is live-only: the daemon, the FIFO, the `/run/voice` dir, the packages. The `client.conf` and Jupyter config lines persist (they live on disk), the daemon and the guardian are processes and `/run` can be tmpfs, so treat all of these as lost at boot; where `/run` persists, the guardian removes a capture FIFO the killed daemon left behind before it loads the source again, and `start` removes a leftover speaker FIFO. Persist with a start hook that each boot:
 
 - installs packages if absent (or bake them into the image - the durable option)
 - recreates the lab-owned runtime dir: `sudo install -d -m 0755 -o "$(id -un)" -g "$(id -gn)" /run/voice`
-- starts the daemon + `voicein` (`jupyterlab_audio start -d`); `module-pipe-source` creates the FIFO at `/run/voice/pulseaudio.fifo`
+- starts the daemon, the speaker sink and the source guardian (`jupyterlab_audio start -d`); the guardian creates the capture FIFO at `/run/voice/pulseaudio.fifo` via `module-pipe-source` while a tab captures
 - exports `AUDIODRIVER=pulseaudio` via the shell rc (`~/.bashrc` / fish `config.fish`)
 
 - `install` covers the one-time setup (packages + both config files) and also provisions `/run/voice`; because `/run` can be tmpfs, the dir step is the one part of `install` that must repeat each boot, so wire both the dir-recreate and `start -d` into the boot hook
-- the FIFO is created only by `module-pipe-source` (via `start`); the extension's `FifoSink` never creates it - it attaches as writer and polls until the FIFO appears
+- the FIFO is created only by `module-pipe-source` (via the guardian while capture runs); the extension's `FifoSink` never creates it - it attaches as writer and polls until the FIFO appears
 - avoid churning the daemon while the extension runs - reloading the pipe-source unlinks/recreates the FIFO, the writer logs `sink reader disconnected, awaiting a new one` and reopens when the new FIFO appears
 
 ## Troubleshooting
 
-| Symptom                                                                       | Cause                                                           | Fix                                                                                       |
-| ----------------------------------------------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `/voice`: "could not find a working audio recorder"                           | `rec --version` exits 1 (no default driver)                     | export `AUDIODRIVER=pulseaudio` in the claude shell (step 6)                              |
-| `rec FAIL sox: Sorry, there is no default audio device configured`            | same as above, seen directly                                    | same                                                                                      |
-| `start`: `module-pipe-source … Module initialization failed`                  | `/run/voice` is missing/not writable                            | ensure `/run/voice` exists and is owned by this user (`install`, or step 2), then `start` |
-| Capture is pure silence (Max ~0.0004)                                         | browser mic toggle is off, or not streaming                     | toggle mic on; confirm a `101 GET …/stream` in the Jupyter log                            |
-| Extension log loops `cannot open sink …` for an errno other than ENOENT/ENXIO | `/run/voice` exists but the FIFO is not writable by the server  | check the FIFO/dir ownership; a missing FIFO is polled silently and is not an error       |
-| `pactl` returns no sources after daemon start                                 | inline `--load=module-pipe-source …` was dropped by arg parsing | load it with `pactl load-module …` (step 4)                                               |
-| Claude reaches a different/absent pulse                                       | a `PULSE_SERVER` in the claude env overrides `client.conf`      | unset it, or point it at `unix:/tmp/pulse-lab/native`                                     |
+| Symptom                                                                                                                   | Cause                                                                                                                                                 | Fix                                                                                                                                                                                                                            |
+| ------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/voice`: "could not find a working audio recorder"                                                                       | `rec --version` exits 1 (no default driver)                                                                                                           | export `AUDIODRIVER=pulseaudio` in the claude shell (step 6)                                                                                                                                                                   |
+| `rec FAIL sox: Sorry, there is no default audio device configured`                                                        | same as above, seen directly                                                                                                                          | same                                                                                                                                                                                                                           |
+| `voicein` does not load while capture runs; `.guardian.log` shows `Module initialization failed`                          | `/run/voice` is missing/not writable                                                                                                                  | ensure `/run/voice` exists and is owned by this user (`install`, or step 2), then `jupyterlab_audio start -d`                                                                                                                  |
+| microphone on: capture never starts, or microphone off: `rec` hangs on a loaded `voicein`, after the source guardian died | the source guardian is not running; the shipped lab-audio unit supervises the daemon, not the guardian, so a mid-life guardian death is not restarted | `jupyterlab_audio validate` reports the guardian; run `jupyterlab_audio start -d` - the new guardian unloads the stale source within one 100 ms poll (measured reconcile 0.044 s); a container restart also re-runs `start -d` |
+| Capture is pure silence (Max ~0.0004)                                                                                     | browser mic toggle is off, or not streaming                                                                                                           | toggle mic on; confirm a `101 GET …/stream` in the Jupyter log                                                                                                                                                                 |
+| Extension log loops `cannot open sink …` for an errno other than ENOENT/ENXIO                                             | `/run/voice` exists but the FIFO is not writable by the server                                                                                        | check the FIFO/dir ownership; a missing FIFO is polled silently and is not an error                                                                                                                                            |
+| `pactl list short sources` shows no `voicein` while no tab captures                                                       | correct state: the guardian unloads the source when capture stops                                                                                     | enable the microphone in the status bar                                                                                                                                                                                        |
+| `rec` exits 2 with `No such entity` while the microphone is off                                                           | expected: the user `client.conf` pins the reader default to the absent `voicein`                                                                      | enable the microphone, then start the reader again                                                                                                                                                                             |
+| Claude reaches a different/absent pulse                                                                                   | a `PULSE_SERVER` or `PULSE_CLIENTCONFIG` in the claude env overrides the user `client.conf`                                                           | unset it, or point it at `unix:/tmp/pulse-lab/native`                                                                                                                                                                          |
 
 ## Key facts
 
 - `install` / `validate` / `status` / `start` / `stop` automate and check this guide; `validate` prints the remaining manual settings (`c.AudioCapture.sink_path`, `AUDIODRIVER=pulseaudio`)
-- Claude's `rec` reaches pulse via `/etc/pulse/client.conf` (no `/mnt/wslg/PulseServer` symlink required); the only blocker was the missing `AUDIODRIVER`
+- Claude's `rec` reaches pulse through the user `~/.config/pulse/client.conf` block written by `install`, which carries both `default-server` and `default-source = voicein` (no `/mnt/wslg/PulseServer` symlink required); the only other requirement is `AUDIODRIVER=pulseaudio`
 - diagnose the recorder with `strace -f -e trace=execve,connect -p <claude-pid>` while running `/voice` - the decisive lines are `execve("/usr/bin/rec", ["rec","--version"])` and its exit code
-- the pulse default source must be `voicein`; SoX with `AUDIODRIVER=pulseaudio` records the default source
+- while capture runs the pulse default source is `voicein` and SoX with `AUDIODRIVER=pulseaudio` records it; while no capture runs the source is absent and the reader's pinned default makes it fail with `No such entity`
 - capture: everything downstream of the FIFO is container plumbing, and the extension's responsibility ends at delivering correct PCM to the FIFO; playback: PulseAudio writes `speaker.fifo`, the extension's responsibility begins at reading it, and the `jupyterlab_audio player` CLI and the `audio:player` relay command are HTTP clients of the extension's authenticated player route

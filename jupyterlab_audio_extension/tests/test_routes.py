@@ -298,8 +298,9 @@ async def test_a_superseded_producer_does_not_clear_the_new_producers_heartbeat(
 
 
 def test_the_capture_heartbeat_is_renamed_into_place_atomically(tmp_path, monkeypatch):
-    # The rec gate reads the marker path while the stamp is written, so a partial stamp must
-    # never be visible there: the write goes to <marker>.tmp and is renamed in one step.
+    # The source guardian reads the marker path while the stamp is written, so a partial
+    # stamp must never be visible there: the write goes to <marker>.tmp and is renamed in
+    # one step.
     from jupyterlab_audio_extension import routes
 
     fifo = str(tmp_path / "pulseaudio.fifo")

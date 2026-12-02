@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -12,10 +13,24 @@ import pytest
 
 import jupyterlab_audio_extension.cli as cli
 from jupyterlab_audio_extension import _sink_path
+from jupyterlab_audio_extension.sink import CAPTURE_MARKER_NAME
 from jupyterlab_audio_extension.speaker import STOP_MARKER_NAME
 
 
-def test_install_dry_run_uses_apt_never_conda(capsys, monkeypatch):
+@pytest.fixture(autouse=True)
+def _clear_pulse_clientconfig(monkeypatch):
+    """No test may read or write a developer's PULSE_CLIENTCONFIG override file."""
+    monkeypatch.delenv("PULSE_CLIENTCONFIG", raising=False)
+
+
+def _temp_install_targets(monkeypatch, tmp_path):
+    """Keep install inside the test: no real client.conf write, no /usr/local/bin/rec touch."""
+    monkeypatch.setattr(cli, "USER_PULSE_CLIENT_CONF", str(tmp_path / "pulse-client.conf"))
+    monkeypatch.setattr(cli, "OLD_REC_GATE_PATH", str(tmp_path / "rec"))
+
+
+def test_install_dry_run_uses_apt_never_conda(tmp_path, capsys, monkeypatch):
+    _temp_install_targets(monkeypatch, tmp_path)
     monkeypatch.setattr(cli, "_COLOR", False)
     # even when conda is present, install must never use it: conda-forge sox lacks the
     # pulseaudio driver, so the recorder always comes from the Debian sox + libsox-fmt-pulse
@@ -35,7 +50,8 @@ def test_install_dry_run_uses_apt_never_conda(capsys, monkeypatch):
     assert "start" in out
 
 
-def test_install_dry_run_lists_all_apt_packages(capsys, monkeypatch):
+def test_install_dry_run_lists_all_apt_packages(tmp_path, capsys, monkeypatch):
+    _temp_install_targets(monkeypatch, tmp_path)
     monkeypatch.setattr(cli, "_COLOR", False)
     monkeypatch.setattr(cli.shutil, "which", lambda name: None)
     rc = cli.main(["install", "--dry-run"])
@@ -51,11 +67,11 @@ def test_install_dry_run_lists_all_apt_packages(capsys, monkeypatch):
     [(None, 0), ("apt-get update", 1), ("apt-get install", 1), ("install -d", 1), ("sh -c", 1)],
 )
 def test_install_with_apt_get_exits_1_only_when_a_command_it_runs_fails(tmp_path, monkeypatch, failing, rc):
+    _temp_install_targets(monkeypatch, tmp_path)
     monkeypatch.setattr(
         cli, "_run", lambda cmd, **kw: 100 if failing and " ".join(cmd).startswith(failing) else 0
     )
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(cli, "_real_rec", lambda: "/usr/bin/rec")
     monkeypatch.setattr(cli, "_jupyter_server_config", lambda: str(tmp_path / "jupyter_server_config.py"))
     sink = str(tmp_path / "voice" / "pulseaudio.fifo")  # a missing directory, so install -d runs
 
@@ -64,9 +80,9 @@ def test_install_with_apt_get_exits_1_only_when_a_command_it_runs_fails(tmp_path
 
 def test_install_prints_done_only_when_no_step_failed(tmp_path, capsys, monkeypatch):
     # DEF-CLI-14: after a failed step install says it failed instead of 'Done.' and the next steps.
+    _temp_install_targets(monkeypatch, tmp_path)
     monkeypatch.setattr(cli, "_COLOR", False)
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(cli, "_real_rec", lambda: "/usr/bin/rec")
     monkeypatch.setattr(cli, "_jupyter_server_config", lambda: str(tmp_path / "jupyter_server_config.py"))
     sink = str(tmp_path / "pulseaudio.fifo")
     failed = "install failed - fix the errors above and run install again"
@@ -87,9 +103,9 @@ def test_install_without_apt_get_fails_only_when_a_package_is_missing(
     tmp_path, capsys, monkeypatch, present, rc
 ):
     # DEF-CLI-15: with no apt-get, install cannot add a missing package, so install fails.
+    _temp_install_targets(monkeypatch, tmp_path)
     monkeypatch.setattr(cli, "_COLOR", False)
     monkeypatch.setattr(cli, "_run", lambda cmd, **kw: 0)
-    monkeypatch.setattr(cli, "_real_rec", lambda: "/usr/bin/rec")
     monkeypatch.setattr(
         cli.shutil, "which", lambda name: None if name == "apt-get" else "/usr/bin/" + name
     )
@@ -136,7 +152,10 @@ def test_validate_reports_missing_and_prints_config(capsys, monkeypatch):
     monkeypatch.setattr(cli, "_sox_has_pulse", lambda: False)
     monkeypatch.setattr(cli.os.path, "isdir", lambda p: False)
     monkeypatch.setattr(cli, "_is_fifo", lambda p: False)
+    monkeypatch.setattr(cli, "_capture_active", lambda sink: False)
+    monkeypatch.setattr(cli, "_guardian_running", lambda sink: False)
     monkeypatch.setattr(cli, "_client_conf_has_default_server", lambda: False)
+    monkeypatch.setattr(cli, "_client_conf_has_default_source", lambda: False)
     monkeypatch.delenv("AUDIODRIVER", raising=False)
 
     rc = cli.main(["validate"])
@@ -151,11 +170,13 @@ def test_validate_reports_missing_and_prints_config(capsys, monkeypatch):
 def test_validate_passes_when_everything_present(capsys, monkeypatch):
     monkeypatch.setattr(cli, "_COLOR", False)
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(cli, "_rec_gate_installed", lambda: True)
     monkeypatch.setattr(cli, "_sox_has_pulse", lambda: True)
     monkeypatch.setattr(cli.os.path, "isdir", lambda p: True)
     monkeypatch.setattr(cli, "_is_fifo", lambda p: True)
+    monkeypatch.setattr(cli, "_capture_active", lambda sink: True)
+    monkeypatch.setattr(cli, "_guardian_running", lambda sink: True)
     monkeypatch.setattr(cli, "_client_conf_has_default_server", lambda: True)
+    monkeypatch.setattr(cli, "_client_conf_has_default_source", lambda: True)
     monkeypatch.setenv("AUDIODRIVER", "pulseaudio")
 
     def fake_pactl(*args):
@@ -185,7 +206,10 @@ def test_validate_json_is_machine_readable(capsys, monkeypatch):
     monkeypatch.setattr(cli, "_sox_has_pulse", lambda: False)
     monkeypatch.setattr(cli.os.path, "isdir", lambda p: False)
     monkeypatch.setattr(cli, "_is_fifo", lambda p: False)
+    monkeypatch.setattr(cli, "_capture_active", lambda sink: False)
+    monkeypatch.setattr(cli, "_guardian_running", lambda sink: False)
     monkeypatch.setattr(cli, "_client_conf_has_default_server", lambda: False)
+    monkeypatch.setattr(cli, "_client_conf_has_default_source", lambda: False)
     monkeypatch.delenv("AUDIODRIVER", raising=False)
 
     rc = cli.main(["validate", "--json"])
@@ -204,11 +228,13 @@ def test_validate_json_is_machine_readable(capsys, monkeypatch):
 
 def test_validate_json_all_present_exits_zero(capsys, monkeypatch):
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(cli, "_rec_gate_installed", lambda: True)
     monkeypatch.setattr(cli, "_sox_has_pulse", lambda: True)
     monkeypatch.setattr(cli.os.path, "isdir", lambda p: True)
     monkeypatch.setattr(cli, "_is_fifo", lambda p: True)
+    monkeypatch.setattr(cli, "_capture_active", lambda sink: True)
+    monkeypatch.setattr(cli, "_guardian_running", lambda sink: True)
     monkeypatch.setattr(cli, "_client_conf_has_default_server", lambda: True)
+    monkeypatch.setattr(cli, "_client_conf_has_default_source", lambda: True)
     monkeypatch.setenv("AUDIODRIVER", "pulseaudio")
 
     def fake_pactl(*args):
@@ -235,7 +261,6 @@ def _status_all_present(monkeypatch):
     """Every status row present, without running a command or querying a real daemon."""
     monkeypatch.setattr(cli, "_COLOR", False)
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(cli, "_rec_gate_installed", lambda: True)
     monkeypatch.setattr(cli, "_sox_has_pulse", lambda: True)
     monkeypatch.setattr(
         cli,
@@ -244,7 +269,10 @@ def _status_all_present(monkeypatch):
     )
     monkeypatch.setattr(cli.os.path, "isdir", lambda p: True)
     monkeypatch.setattr(cli, "_is_fifo", lambda p: True)
+    monkeypatch.setattr(cli, "_capture_active", lambda sink: True)
+    monkeypatch.setattr(cli, "_guardian_running", lambda sink: True)
     monkeypatch.setattr(cli, "_client_conf_has_default_server", lambda: True)
+    monkeypatch.setattr(cli, "_client_conf_has_default_source", lambda: True)
     monkeypatch.setenv("AUDIODRIVER", "pulseaudio")
 
     def fake_pactl(*args, **kwargs):
@@ -275,15 +303,16 @@ STATUS_ROWS = (
     "libsox-fmt-pulse (SoX PulseAudio driver)",
     "runtime dir /run/voice",
     "FIFO /run/voice/pulseaudio.fifo",
-    "speaker FIFO /run/voice/speaker.fifo",
     "PulseAudio daemon reachable",
+    "source guardian running",
     "source 'voicein' connected",
     "default source is 'voicein'",
+    "speaker FIFO /run/voice/speaker.fifo",
     "sink 'voiceout' connected",
     "default sink is 'voiceout'",
     "default-server in client.conf",
+    "default-source pin in ~/.config/pulse/client.conf",
     "AUDIODRIVER=pulseaudio in this env",
-    "rec gate first on PATH",
 )
 
 
@@ -417,14 +446,15 @@ def test_status_json_carries_the_same_rows_and_examples(capsys, monkeypatch):
         "runtime dir /run/voice",
         "FIFO /run/voice/pulseaudio.fifo",
         "PulseAudio daemon reachable",
+        "source guardian running",
         "source 'voicein' connected",
         "default source is 'voicein'",
         "speaker FIFO /run/voice/speaker.fifo",
         "sink 'voiceout' connected",
         "default sink is 'voiceout'",
         "default-server in client.conf",
+        "default-source pin in ~/.config/pulse/client.conf",
         "AUDIODRIVER=pulseaudio in this env",
-        "rec gate first on PATH",
     ]
     assert all(row["ok"] for row in data["checks"])
     assert "\x1b[" not in out
@@ -448,7 +478,9 @@ def test_pactl_pins_pulse_server_to_the_cli_socket_only_when_asked(monkeypatch):
 
 
 def test_status_help_and_the_top_level_help_list_the_command(capsys):
-    assert "{install,validate,status,start,stop,player}" in _help(capsys)
+    usage = _help(capsys).split("\n", 1)[0]
+    for command in ("install", "validate", "status", "start", "stop", "player"):
+        assert command in usage
 
     out = _help(capsys, "status")
     assert "examples:\n  jupyterlab_audio status" in out
@@ -464,48 +496,46 @@ def _record_runs(monkeypatch):
     return runs
 
 
-def test_start_removes_a_leftover_fifo_before_loading_the_source(tmp_path, monkeypatch):
-    # DEF-CLI-6: module-pipe-source refuses an existing path, so a FIFO left by a killed
-    # daemon is removed before the source is loaded.
-    sink = str(tmp_path / "pulseaudio.fifo")
-    os.mkfifo(sink)
+def test_start_never_loads_the_capture_modules(tmp_path, monkeypatch):
+    # The source guardian owns voicein; start loads only the speaker sink.
     runs = _record_runs(monkeypatch)
     monkeypatch.setattr(cli, "_daemon_running", lambda: True)
-    monkeypatch.setattr(cli, "_source_loaded", lambda: False)
+    monkeypatch.setattr(cli, "_sink_loaded", lambda: True)
 
-    cli._start_pulse_and_source(sink, dry=False)
+    cli._start_pulse_and_source(str(tmp_path / "pulseaudio.fifo"), dry=False)
 
-    load = next(i for i, cmd in enumerate(runs) if "load-module" in cmd)
-    assert ["rm", "-f", sink] in runs[:load]
+    assert not any(
+        "module-pipe-source" in cmd or "module-null-sink" in cmd or "module-loopback" in cmd
+        for cmd in runs
+    )
 
 
-def test_start_exits_1_when_the_source_did_not_load(tmp_path, capsys, monkeypatch):
-    # DEF-CLI-6: a daemon without voicein is a failed start, not exit 0.
-    _record_runs(monkeypatch)
+def test_start_starts_the_source_guardian(tmp_path, capsys, monkeypatch):
+    sink = str(tmp_path / "pulseaudio.fifo")
+    monkeypatch.setattr(cli, "_start_pulse_and_source", lambda sink, dry: None)
     monkeypatch.setattr(cli, "_daemon_running", lambda: True)
-    monkeypatch.setattr(cli, "_source_loaded", lambda: False)
+    monkeypatch.setattr(cli, "_sink_loaded", lambda: True)
+    started = []
+    monkeypatch.setattr(cli, "_start_guardian", lambda s: started.append(s) or True)
+    monkeypatch.setattr(cli, "_guardian_running", lambda s: True)
+
+    assert cli.main(["start", "-d", "--sink-path", sink]) == 0
+
+    assert started == [sink]
+    assert "source guardian" in capsys.readouterr().out
+
+
+def test_start_exits_1_when_the_source_guardian_did_not_start(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_start_pulse_and_source", lambda sink, dry: None)
+    monkeypatch.setattr(cli, "_daemon_running", lambda: True)
+    monkeypatch.setattr(cli, "_sink_loaded", lambda: True)
+    monkeypatch.setattr(cli, "_start_guardian", lambda s: False)
+    monkeypatch.setattr(cli, "_guardian_running", lambda s: False)
 
     rc = cli.main(["start", "-d", "--sink-path", str(tmp_path / "pulseaudio.fifo")])
 
     assert rc == 1
     assert "validate" in capsys.readouterr().out
-
-
-
-def test_start_keeps_voicein_reading_through_a_drain(tmp_path, monkeypatch):
-    # DEF-BRIDGE-7: a loopback from voicein into the voicedrain null sink keeps the
-    # pipe-source reading, so no old audio waits in the FIFO for /voice.
-    runs = _record_runs(monkeypatch)
-    monkeypatch.setattr(cli, "_daemon_running", lambda: True)
-    monkeypatch.setattr(cli, "_source_loaded", lambda: False)
-
-    cli._start_pulse_and_source(str(tmp_path / "pulseaudio.fifo"), dry=False)
-
-    loads = [cmd for cmd in runs if "load-module" in cmd]
-    assert [cmd[2] for cmd in loads[:3]] == ["module-pipe-source", "module-null-sink", "module-loopback"]
-    assert "sink_name=voicedrain" in loads[1]
-    assert f"source={cli.SOURCE_NAME}" in loads[2] and "sink=voicedrain" in loads[2]
-    assert cli.SOURCE_NAME not in "voicedrain"  # _source_loaded matches by substring
 
 
 SPEAKER_LOAD = [
@@ -528,7 +558,6 @@ def _speaker_load(sink_dir):
 def test_start_loads_voiceout_as_the_default_sink_then_suspend_on_idle(tmp_path, monkeypatch):
     runs = _record_runs(monkeypatch)
     monkeypatch.setattr(cli, "_daemon_running", lambda: True)
-    monkeypatch.setattr(cli, "_source_loaded", lambda: False)
 
     cli._start_pulse_and_source(str(tmp_path / "pulseaudio.fifo"), dry=False)
 
@@ -541,7 +570,6 @@ def test_start_loads_voiceout_as_the_default_sink_then_suspend_on_idle(tmp_path,
 def test_start_keeps_a_loaded_suspend_on_idle(tmp_path, monkeypatch):
     runs = _record_runs(monkeypatch)
     monkeypatch.setattr(cli, "_daemon_running", lambda: True)
-    monkeypatch.setattr(cli, "_source_loaded", lambda: True)
     monkeypatch.setattr(cli, "_pactl", lambda *a: (0, "7\tmodule-suspend-on-idle\t\t\n"))
 
     cli._start_pulse_and_source(str(tmp_path / "pulseaudio.fifo"), dry=False)
@@ -554,7 +582,6 @@ def test_start_removes_a_leftover_speaker_fifo_before_loading_voiceout(tmp_path,
     os.mkfifo(speaker)
     runs = _record_runs(monkeypatch)
     monkeypatch.setattr(cli, "_daemon_running", lambda: True)
-    monkeypatch.setattr(cli, "_source_loaded", lambda: True)
 
     cli._start_pulse_and_source(str(tmp_path / "pulseaudio.fifo"), dry=False)
 
@@ -562,10 +589,9 @@ def test_start_removes_a_leftover_speaker_fifo_before_loading_voiceout(tmp_path,
 
 
 def test_start_loads_voiceout_on_a_running_daemon_that_lacks_it(tmp_path, monkeypatch):
-    # A daemon started by an older start has voicein but no voiceout.
+    # The daemon runs but has no voiceout, as after a daemon-only start.
     runs = _record_runs(monkeypatch)
     monkeypatch.setattr(cli, "_daemon_running", lambda: True)
-    monkeypatch.setattr(cli, "_source_loaded", lambda: True)
 
     cli._start_pulse_and_source(str(tmp_path / "pulseaudio.fifo"), dry=False)
 
@@ -576,7 +602,6 @@ def test_start_loads_voiceout_on_a_running_daemon_that_lacks_it(tmp_path, monkey
 def test_start_exits_1_when_voiceout_did_not_load(tmp_path, capsys, monkeypatch):
     _record_runs(monkeypatch)
     monkeypatch.setattr(cli, "_daemon_running", lambda: True)
-    monkeypatch.setattr(cli, "_source_loaded", lambda: True)
     monkeypatch.setattr(cli, "_sink_loaded", lambda: False)
 
     rc = cli.main(["start", "-d", "--sink-path", str(tmp_path / "pulseaudio.fifo")])
@@ -627,8 +652,10 @@ def test_interrupted_start_records_the_stop_marker(tmp_path, capsys, monkeypatch
     sink = str(tmp_path / "pulseaudio.fifo")
     monkeypatch.setattr(cli, "_start_pulse_and_source", lambda sink, dry: None)
     monkeypatch.setattr(cli, "_daemon_running", lambda: True)
-    monkeypatch.setattr(cli, "_source_loaded", lambda: True)
     monkeypatch.setattr(cli, "_sink_loaded", lambda: True)
+    monkeypatch.setattr(cli, "_start_guardian", lambda s: True)
+    monkeypatch.setattr(cli, "_guardian_running", lambda s: True)
+    monkeypatch.setattr(cli, "_stop_guardian", lambda s: 0)
     monkeypatch.setattr(cli, "_stop_daemon", lambda: 0)
 
     def interrupted(_seconds):
@@ -648,8 +675,9 @@ def test_start_clears_the_stop_marker_only_after_every_component_loaded(tmp_path
     marker = tmp_path / STOP_MARKER_NAME
     monkeypatch.setattr(cli, "_start_pulse_and_source", lambda sink, dry: None)
     monkeypatch.setattr(cli, "_daemon_running", lambda: True)
-    monkeypatch.setattr(cli, "_source_loaded", lambda: True)
     monkeypatch.setattr(cli, "_sink_loaded", lambda: True)
+    monkeypatch.setattr(cli, "_start_guardian", lambda s: True)
+    monkeypatch.setattr(cli, "_guardian_running", lambda s: True)
 
     marker.write_text("")
     assert cli.main(["start", "-d", "--sink-path", sink]) == 0
@@ -664,11 +692,13 @@ def test_start_clears_the_stop_marker_only_after_every_component_loaded(tmp_path
 def test_validate_reports_the_speaker_rows(capsys, monkeypatch):
     monkeypatch.setattr(cli, "_COLOR", False)
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(cli, "_rec_gate_installed", lambda: True)
     monkeypatch.setattr(cli, "_sox_has_pulse", lambda: True)
     monkeypatch.setattr(cli.os.path, "isdir", lambda p: True)
     monkeypatch.setattr(cli, "_is_fifo", lambda p: p != "/run/voice/speaker.fifo")
+    monkeypatch.setattr(cli, "_capture_active", lambda sink: True)
+    monkeypatch.setattr(cli, "_guardian_running", lambda sink: True)
     monkeypatch.setattr(cli, "_client_conf_has_default_server", lambda: True)
+    monkeypatch.setattr(cli, "_client_conf_has_default_source", lambda: True)
     monkeypatch.setenv("AUDIODRIVER", "pulseaudio")
 
     def fake_pactl(*args):
@@ -701,21 +731,6 @@ def test_validate_reports_the_speaker_rows(capsys, monkeypatch):
     )
 
 
-def test_start_moves_the_voicein_loopback_back_to_voicedrain(tmp_path, monkeypatch):
-    # A new default sink takes the loopback off voicedrain; on voiceout it would play the
-    # microphone in the tab and keep voiceout from going idle.
-    runs = _record_runs(monkeypatch)
-    monkeypatch.setattr(cli, "_daemon_running", lambda: True)
-    monkeypatch.setattr(cli, "_source_loaded", lambda: True)
-    inputs = "3\t1\t-\tmodule-loopback.c\ts16le 1ch 16000Hz\n"
-    monkeypatch.setattr(cli, "_pactl", lambda *a: (0, inputs))
-
-    cli._start_pulse_and_source(str(tmp_path / "pulseaudio.fifo"), dry=False)
-
-    move = runs.index(["pactl", "move-sink-input", "3", "voicedrain"])
-    assert move > runs.index(["pactl", "set-default-sink", "voiceout"])
-
-
 def _help(capsys, *argv):
     with pytest.raises(SystemExit) as exited:
         cli.main([*argv, "--help"])
@@ -736,7 +751,8 @@ def test_help_lists_the_exit_codes(capsys):
     # ACC-PLAYER-103: the player path adds refused, unreachable and usage exits.
     assert "a player request was refused or the server was unreachable" in flat
     assert "unknown command or flag (usage)" in flat
-    assert "stop kills the PulseAudio daemon" in flat
+    assert "the speaker sink or the source guardian" in flat
+    assert "stop stops the source guardian and kills the PulseAudio daemon" in flat
     assert "player stop ends playback" in flat
 
 
@@ -752,7 +768,7 @@ def test_help_names_the_environment_variables_it_reads(capsys):
         ("install", ["Does not start the daemon"]),
         ("validate", ["Exits 1 when a component is missing"]),
         ("start", ["the microphone source voicein", "the speaker sink voiceout"]),
-        ("stop", ["Kill the PulseAudio daemon", "cannot be undone without start"]),
+        ("stop", ["kill the PulseAudio daemon", "cannot be undone without start"]),
         (
             "player",
             ["play, pause, resume, stop, clear and status", "player stop ends playback"],
@@ -1361,23 +1377,311 @@ def test_player_help_lists_every_action_with_an_example(capsys):
     assert "earliest queued file" in play_help
 
 
-# --------------------------------------------------------------------------- rec gate
+# --------------------------------------------------------------------- source guardian
 
 
-def test_render_rec_gate_embeds_the_real_rec_the_marker_and_the_refusal(tmp_path):
+def _stamp(sink, stamp_ms=None):
+    marker = os.path.join(os.path.dirname(sink), CAPTURE_MARKER_NAME)
+    value = int(time.time() * 1000) if stamp_ms is None else stamp_ms
+    with open(marker, "w", encoding="ascii") as handle:
+        handle.write(str(value))
+    return marker
+
+
+def _fake_pactl(modules, calls):
+    """A pactl stand-in: the module table is answered, every command succeeds."""
+
+    def fake(*args):
+        calls.append(args)
+        if args == ("list", "short", "modules"):
+            return 0, modules
+        return 0, ""
+
+    return fake
+
+
+def test_guardian_tick_with_a_fresh_heartbeat_loads_the_source_and_drain(
+    tmp_path, monkeypatch
+):
     sink = str(tmp_path / "pulseaudio.fifo")
+    _stamp(sink)
+    calls = []
+    monkeypatch.setattr(cli, "_pactl", _fake_pactl("", calls))
 
-    script = cli._render_rec_gate(sink, "/usr/bin/rec")
+    cli._guardian_tick(sink)
 
-    assert script.startswith("#!/bin/sh")
-    assert cli.REC_GATE_SENTINEL in script
-    assert "REAL='/usr/bin/rec'" in script
-    assert f"MARKER='{tmp_path / '.capturing'}'" in script
-    assert "microphone capture is not running" in script
-    assert "exit 1" in script
+    assert calls == [
+        ("list", "short", "modules"),
+        (
+            "load-module",
+            "module-pipe-source",
+            "source_name=voicein",
+            f"file={sink}",
+            "format=s16le",
+            "rate=16000",
+            "channels=1",
+        ),
+        ("load-module", "module-null-sink", "sink_name=voicedrain"),
+        ("load-module", "module-loopback", "source=voicein", "sink=voicedrain"),
+        ("set-default-source", "voicein"),
+    ]
 
 
-def test_install_dry_run_prints_the_rec_gate_install_line(tmp_path, capsys, monkeypatch):
+def test_guardian_tick_makes_no_calls_when_nothing_changes(tmp_path, monkeypatch):
+    sink = str(tmp_path / "pulseaudio.fifo")
+    _stamp(sink)
+    modules = (
+        f"10\tmodule-pipe-source\tsource_name=voicein file={sink} format=s16le\n"
+        "20\tmodule-null-sink\tsink_name=voicedrain\n"
+        "30\tmodule-loopback\tsource=voicein sink=voicedrain\n"
+    )
+    calls = []
+    monkeypatch.setattr(cli, "_pactl", _fake_pactl(modules, calls))
+
+    cli._guardian_tick(sink)
+
+    assert calls == [("list", "short", "modules")]
+
+
+def test_guardian_tick_with_a_stale_heartbeat_unloads_the_loopback_before_the_source(
+    tmp_path, monkeypatch
+):
+    sink = str(tmp_path / "pulseaudio.fifo")
+    _stamp(sink, int(time.time() * 1000) - 5000)
+    modules = (
+        f"10\tmodule-pipe-source\tsource_name=voicein file={sink}\n"
+        "20\tmodule-loopback\tsource=voicein sink=voicedrain\n"
+    )
+    calls = []
+    monkeypatch.setattr(cli, "_pactl", _fake_pactl(modules, calls))
+
+    cli._guardian_tick(sink)
+
+    assert calls == [
+        ("list", "short", "modules"),
+        ("unload-module", "20"),
+        ("unload-module", "10"),
+    ]
+
+
+def test_guardian_tick_without_a_heartbeat_and_no_module_makes_no_calls(
+    tmp_path, monkeypatch
+):
+    sink = str(tmp_path / "pulseaudio.fifo")
+    calls = []
+    monkeypatch.setattr(cli, "_pactl", _fake_pactl("", calls))
+
+    cli._guardian_tick(sink)
+
+    assert calls == [("list", "short", "modules")]
+
+
+def test_guardian_adopts_a_loaded_source_and_unloads_an_extra_loopback(
+    tmp_path, monkeypatch
+):
+    sink = str(tmp_path / "pulseaudio.fifo")
+    _stamp(sink)
+    modules = (
+        f"10\tmodule-pipe-source\tsource_name=voicein file={sink}\n"
+        "20\tmodule-null-sink\tsink_name=voicedrain\n"
+        "30\tmodule-loopback\tsource=voicein sink=voicedrain\n"
+        "31\tmodule-loopback\tsource=voicein sink=voicedrain\n"
+    )
+    calls = []
+    monkeypatch.setattr(cli, "_pactl", _fake_pactl(modules, calls))
+
+    cli._guardian_tick(sink)
+
+    assert calls == [("list", "short", "modules"), ("unload-module", "31")]
+    assert not any(call[0] == "load-module" for call in calls)
+
+
+def test_guardian_tick_removes_a_leftover_fifo_before_loading(tmp_path, monkeypatch):
+    sink = str(tmp_path / "pulseaudio.fifo")
+    os.mkfifo(sink)
+    _stamp(sink)
+    calls = []
+    monkeypatch.setattr(cli, "_pactl", _fake_pactl("", calls))
+
+    cli._guardian_tick(sink)
+
+    assert not os.path.exists(sink)
+    assert calls[1][0:2] == ("load-module", "module-pipe-source")
+
+
+def test_guardian_single_owner_exits_without_a_second_process(tmp_path):
+    sink = str(tmp_path / "pulseaudio.fifo")
+    runtime = str(tmp_path / "pulse")
+    env = dict(
+        os.environ,
+        HOME=str(tmp_path / "home"),
+        JUPYTERLAB_AUDIO_PULSE_RUNTIME=runtime,
+        PULSE_SERVER=f"unix:{runtime}/native",
+        PYTHONPATH=str(pathlib.Path(cli.__file__).resolve().parents[1]),
+    )
+    for name in ("PULSE_CLIENTCONFIG", "PULSE_RUNTIME_PATH", "PULSE_STATE_PATH"):
+        env.pop(name, None)
+    command = [
+        sys.executable,
+        "-m",
+        "jupyterlab_audio_extension.cli",
+        "guardian",
+        "--sink-path",
+        sink,
+    ]
+    first = subprocess.Popen(
+        command,
+        env=env,
+        cwd=str(pathlib.Path(cli.__file__).resolve().parents[1]),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    pidfile = tmp_path / cli.GUARDIAN_PID_NAME
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if pidfile.read_text(encoding="ascii").strip() == str(first.pid):
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        assert pidfile.read_text(encoding="ascii").strip() == str(first.pid)
+
+        second = subprocess.run(command, env=env, capture_output=True, timeout=5)
+
+        assert second.returncode == 0
+        assert pidfile.read_text(encoding="ascii").strip() == str(first.pid)
+    finally:
+        first.terminate()
+        try:
+            first.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            first.kill()
+            first.wait()
+
+
+def test_guardian_running_requires_the_lock_not_only_a_live_pid(tmp_path):
+    # The pid is this test's own and alive; without the lock it is a reused pid.
+    import fcntl
+
+    sink = str(tmp_path / "pulseaudio.fifo")
+    pidfile = tmp_path / cli.GUARDIAN_PID_NAME
+    pidfile.write_text(str(os.getpid()), encoding="ascii")
+    assert cli._guardian_running(sink) is False
+
+    with open(pidfile, "a", encoding="ascii") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert cli._guardian_running(sink) is True
+
+
+def test_stop_ends_the_guardian_before_the_daemon(tmp_path, monkeypatch):
+    events = []
+    monkeypatch.setattr(cli, "_stop_guardian", lambda sink: events.append("guardian") or 0)
+    monkeypatch.setattr(cli, "_daemon_running", lambda: True)
+    monkeypatch.setattr(cli, "_stop_daemon", lambda: events.append("daemon") or 0)
+
+    assert cli.main(["stop", "--sink-path", str(tmp_path / "pulseaudio.fifo")]) == 0
+
+    assert events == ["guardian", "daemon"]
+
+
+# ------------------------------------------------------------------------- client pin
+
+
+def test_install_client_pin_writes_both_lines_once_and_preserves_other_lines(
+    tmp_path, monkeypatch
+):
+    conf = tmp_path / "client.conf"
+    conf.write_text("# user comment\nautospawn = no\n")
+    monkeypatch.setattr(cli, "USER_PULSE_CLIENT_CONF", str(conf))
+
+    assert cli._install_client_pin(dry=False) == 0
+    once = conf.read_text()
+    assert cli._install_client_pin(dry=False) == 0
+
+    text = conf.read_text()
+    assert text == once
+    assert text.startswith("# BEGIN jupyterlab_audio\n")
+    assert text.index("# BEGIN jupyterlab_audio") < text.index("# user comment")
+    assert text.count("# BEGIN jupyterlab_audio") == 1
+    assert text.count("# END jupyterlab_audio") == 1
+    assert f"default-server = unix:{cli.PULSE_SOCKET}" in text
+    assert f"default-source = {cli.SOURCE_NAME}" in text
+    assert "# user comment" in text and "autospawn = no" in text
+
+
+def test_install_client_pin_comments_out_a_conflicting_default_source(
+    tmp_path, monkeypatch
+):
+    conf = tmp_path / "client.conf"
+    conf.write_text("default-source = voiceout\n")
+    monkeypatch.setattr(cli, "USER_PULSE_CLIENT_CONF", str(conf))
+
+    assert cli._install_client_pin(dry=False) == 0
+
+    text = conf.read_text()
+    assert "# default-source = voiceout" in text
+    assert "\ndefault-source = voiceout" not in text
+    assert cli._client_conf_has_default_source() is True
+    assert text.count(f"default-source = {cli.SOURCE_NAME}") == 1
+
+
+def test_client_conf_rows_read_the_pulse_clientconfig_override(tmp_path, monkeypatch):
+    conf = tmp_path / "override.conf"
+    conf.write_text(
+        f"[options]\ndefault-server = unix:{cli.PULSE_SOCKET}\n"
+        f"default-source = {cli.SOURCE_NAME}\n"
+    )
+    monkeypatch.setenv("PULSE_CLIENTCONFIG", str(conf))
+
+    assert cli._client_conf_has_default_server() is True
+    assert cli._client_conf_has_default_source() is True
+
+
+def test_install_client_pin_writes_the_pulse_clientconfig_override(tmp_path, monkeypatch):
+    override = tmp_path / "override.conf"
+    user_conf = tmp_path / "client.conf"
+    monkeypatch.setattr(cli, "USER_PULSE_CLIENT_CONF", str(user_conf))
+    monkeypatch.setenv("PULSE_CLIENTCONFIG", str(override))
+
+    assert cli._install_client_pin(dry=False) == 0
+
+    assert f"default-source = {cli.SOURCE_NAME}" in override.read_text()
+    assert not user_conf.exists()
+
+
+def test_install_client_pin_writes_the_block_before_a_malformed_preserved_line(
+    tmp_path, monkeypatch
+):
+    conf = tmp_path / "client.conf"
+    conf.write_text("[options]\nautospawn = maybe\nthis is not a setting\n")
+    monkeypatch.setattr(cli, "USER_PULSE_CLIENT_CONF", str(conf))
+
+    assert cli._install_client_pin(dry=False) == 0
+
+    text = conf.read_text()
+    assert text.startswith("# BEGIN jupyterlab_audio\n")
+    assert text.index("# END jupyterlab_audio") < text.index("[options]\nautospawn = maybe")
+    assert "this is not a setting" in text
+    assert cli._client_conf_has_default_server() is True
+    assert cli._client_conf_has_default_source() is True
+
+
+def test_client_conf_scan_takes_the_last_value_and_stops_at_the_first_error():
+    values = cli._client_conf_scan(
+        ["# comment\n", "default-source = voiceout\n", "default-source = voicein\n"]
+    )
+    assert values["default-source"] == "voicein"
+
+    values = cli._client_conf_scan(
+        ["default-source = voicein\n", "broken line\n", "default-server = unix:/later\n"]
+    )
+    assert "default-server" not in values
+
+
+def test_install_dry_run_names_no_rec_gate(tmp_path, capsys, monkeypatch):
+    _temp_install_targets(monkeypatch, tmp_path)
     monkeypatch.setattr(cli, "_COLOR", False)
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
     monkeypatch.setattr(
@@ -1388,79 +1692,133 @@ def test_install_dry_run_prints_the_rec_gate_install_line(tmp_path, capsys, monk
     assert cli.main(argv) == 0
 
     out = capsys.readouterr().out
-    assert "5) Install the rec gate" in out
-    assert "install -m 0755" in out and "/usr/local/bin/rec" in out
+    assert str(tmp_path / "rec") not in out
+    assert "# BEGIN jupyterlab_audio" in out
+    assert f"default-source = {cli.SOURCE_NAME}" in out
 
 
-def test_install_refuses_to_overwrite_a_foreign_rec(tmp_path, capsys, monkeypatch):
+def test_remove_old_rec_gate_removes_only_its_own_file(tmp_path, monkeypatch):
     gate = tmp_path / "rec"
-    binary = b"\x7fELF\x02\x01\x01\x00\xff\xfe"
-    gate.write_bytes(binary)
-    monkeypatch.setattr(cli, "REC_GATE_PATH", str(gate))
-    monkeypatch.setattr(cli, "_COLOR", False)
+    gate.write_text("#!/bin/sh\n# jupyterlab_audio rec gate\nexit 1\n")
+    monkeypatch.setattr(cli, "OLD_REC_GATE_PATH", str(gate))
     calls = []
     monkeypatch.setattr(cli, "_run", lambda cmd, **kw: calls.append(cmd) or 0)
 
-    assert cli._install_rec_gate(str(tmp_path / "pulseaudio.fifo"), dry=False) == 1
+    assert cli._remove_old_rec_gate(dry=False) == 0
 
-    assert gate.read_bytes() == binary
-    assert calls == []
-    assert "refusing to overwrite" in capsys.readouterr().out
+    assert calls == [["rm", "-f", str(gate)]]
 
 
-def test_rec_gate_installed_is_false_for_the_system_rec_and_true_for_the_gate(
-    tmp_path, monkeypatch
+def test_remove_old_rec_gate_leaves_a_foreign_file_and_fails(
+    tmp_path, capsys, monkeypatch
 ):
     gate = tmp_path / "rec"
-    monkeypatch.setattr(cli, "REC_GATE_PATH", str(gate))
-    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/rec")
-    assert cli._rec_gate_installed() is False
+    gate.write_text("#!/bin/sh\necho foreign\n")
+    monkeypatch.setattr(cli, "OLD_REC_GATE_PATH", str(gate))
+    calls = []
+    monkeypatch.setattr(cli, "_run", lambda cmd, **kw: calls.append(cmd) or 0)
 
-    monkeypatch.setattr(cli.shutil, "which", lambda name: str(gate))
-    assert cli._rec_gate_installed() is False  # the path matches but the file is absent
+    assert cli._remove_old_rec_gate(dry=False) == 1
 
-    gate.write_text("#!/bin/sh\necho not the gate\n")
-    assert cli._rec_gate_installed() is False  # the path matches but the content is foreign
-
-    gate.write_text(cli.REC_GATE_SENTINEL + "\n")
-    assert cli._rec_gate_installed() is True
+    assert calls == []
+    assert gate.exists()
+    assert "not the audio rec gate" in capsys.readouterr().out
 
 
-def test_validate_marks_a_missing_rec_gate(capsys, monkeypatch):
-    monkeypatch.setattr(cli, "_COLOR", False)
-    monkeypatch.setattr(cli, "_rec_gate_installed", lambda: False)
-    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(cli, "_sox_has_pulse", lambda: True)
-    monkeypatch.setattr(cli.os.path, "isdir", lambda p: True)
-    monkeypatch.setattr(cli, "_is_fifo", lambda p: True)
+# ----------------------------------------------------------------- capture-aware rows
+
+
+def _component_rows(
+    monkeypatch, sink, *, active, fifo, sources, default_source, guardian=True
+):
+    monkeypatch.setattr(cli, "_capture_active", lambda path: active)
+    monkeypatch.setattr(cli, "_is_fifo", lambda path: fifo)
+    monkeypatch.setattr(cli, "_guardian_running", lambda path: guardian)
     monkeypatch.setattr(cli, "_client_conf_has_default_server", lambda: True)
-    monkeypatch.setenv("AUDIODRIVER", "pulseaudio")
+    monkeypatch.setattr(cli, "_client_conf_has_default_source", lambda: True)
 
     def fake_pactl(*args, **kwargs):
-        if args and args[0] == "info":
-            return 0, (
-                f"Default Source: {cli.SOURCE_NAME}\nDefault Sink: {cli.SPEAKER_SINK_NAME}\n"
+        if args[0] == "info":
+            return 0, f"Default Source: {default_source}\nDefault Sink: voiceout\n"
+        if args[1:3] == ("short", "sources"):
+            return 0, "".join(
+                f"{index}\t{name}\tmodule-pipe-source.c\n"
+                for index, name in enumerate(sources)
             )
-        return 0, (
-            f"1\t{cli.SOURCE_NAME}\tmodule-pipe-source.c\n"
-            f"2\t{cli.SPEAKER_SINK_NAME}\tmodule-pipe-sink.c\n"
-        )
+        if args[1:3] == ("short", "sinks"):
+            return 0, "1\tvoiceout\tmodule-pipe-sink.c\n"
+        raise AssertionError(args)
 
     monkeypatch.setattr(cli, "_pactl", fake_pactl)
-
-    assert cli.main(["validate"]) == 1
-
-    out = capsys.readouterr().out
-    assert "[MISS]  rec gate first on PATH" in out
-    assert "jupyterlab_audio install" in out
+    return {label: (ok, fix) for label, ok, fix in cli._component_checks(sink)}
 
 
-def test_status_marks_a_missing_rec_gate_and_names_the_fix(capsys, monkeypatch):
-    _status_all_present(monkeypatch)
-    monkeypatch.setattr(cli, "_rec_gate_installed", lambda: False)
+VOICEIN_ROWS = (
+    "source 'voicein' connected",
+    "default source is 'voicein'",
+)
 
-    assert cli.main(["status"]) == 1
 
-    out = capsys.readouterr().out
-    assert "[MISS]  rec gate first on PATH" in out
-    assert "jupyterlab_audio install" in out
+@pytest.mark.parametrize(
+    "active, fifo, sources, default_source, expected",
+    [
+        # capture off: the source and its FIFO are absent, the default is another source
+        (False, False, [], "auto_null.monitor", True),
+        # capture off: a FIFO left by a killed daemon is the tolerated leftover
+        (False, True, [], "auto_null.monitor", True),
+        # capture on: the source and its FIFO are loaded and the default
+        (True, True, ["voicein"], "voicein", True),
+        # capture stopped but the source was left loaded
+        (False, True, ["voicein"], "voicein", False),
+        # a fresh heartbeat but the source did not load
+        (True, False, [], "voiceout.monitor", False),
+    ],
+)
+def test_component_rows_are_capture_aware(
+    tmp_path, monkeypatch, active, fifo, sources, default_source, expected
+):
+    rows = _component_rows(
+        monkeypatch,
+        "/run/voice/pulseaudio.fifo",
+        active=active,
+        fifo=fifo,
+        sources=sources,
+        default_source=default_source,
+    )
+
+    for row in VOICEIN_ROWS:
+        assert rows[row][0] is expected, row
+        if not expected:
+            assert "jupyterlab_audio start -d" in rows[row][1]
+    # At rest a FIFO is the tolerated leftover; while capture runs it must be a real FIFO.
+    assert rows["FIFO /run/voice/pulseaudio.fifo"][0] is (fifo if active else True)
+
+
+def test_component_rows_carry_the_guardian_and_pin_and_no_rec_gate(tmp_path, monkeypatch):
+    rows = _component_rows(
+        monkeypatch,
+        "/run/voice/pulseaudio.fifo",
+        active=True,
+        fifo=True,
+        sources=["voicein"],
+        default_source="voicein",
+    )
+
+    assert rows["source guardian running"][0] is True
+    assert "default-source pin in ~/.config/pulse/client.conf" in rows
+    assert "rec gate first on PATH" not in rows
+
+
+def test_component_rows_report_the_guardian_liveness(tmp_path, monkeypatch):
+    rows = _component_rows(
+        monkeypatch,
+        "/run/voice/pulseaudio.fifo",
+        active=True,
+        fifo=True,
+        sources=["voicein"],
+        default_source="voicein",
+        guardian=False,
+    )
+
+    assert rows["source guardian running"][0] is False
+    assert "jupyterlab_audio start -d" in rows["source guardian running"][1]

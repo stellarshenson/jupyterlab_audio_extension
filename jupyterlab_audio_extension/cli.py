@@ -7,11 +7,12 @@ container, exactly as documented in ``docs/jupyterlab-enable-claude-voice.md``.
 
 Commands:
   install   - install packages, provision the lab-owned FIFO directory, write the PulseAudio
-              client config and the extension's sink_path; does not start the daemon
-  start     - start the userspace PulseAudio daemon and load the pipe-source (which creates
-              the FIFO) as the default source and the pipe-sink (which creates the speaker
-              FIFO) as the default sink
-  stop      - kill the userspace PulseAudio daemon
+              client config, pin the default source and the extension's sink_path, and
+              remove a rec gate an older version installed; does not start the daemon
+  start     - start the userspace PulseAudio daemon, load the pipe-sink (which creates the
+              speaker FIFO) as the default sink, and start the source guardian, which loads
+              the pipe-source (which creates the capture FIFO) while a tab captures
+  stop      - stop the source guardian and kill the userspace PulseAudio daemon
   validate  - check every component is in place and print how to configure what is missing,
               including the AUDIODRIVER=pulseaudio setting the claude process needs
   status    - print one read-only report: the installed distribution, the required software
@@ -24,10 +25,11 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
-import tempfile
+import time
 import urllib.error
 import urllib.request
 
@@ -39,9 +41,14 @@ SOURCE_NAME = "voicein"
 SPEAKER_SINK_NAME = "voiceout"
 SPEAKER_RATE = 48000
 SPEAKER_CHANNELS = 2
-PULSE_RUNTIME_PATH = "/tmp/pulse-lab"
+# Test seam: a functional start -d test points the CLI at an isolated daemon instead of the
+# lab's /tmp/pulse-lab.
+PULSE_RUNTIME_PATH = os.environ.get("JUPYTERLAB_AUDIO_PULSE_RUNTIME", "/tmp/pulse-lab")
 PULSE_SOCKET = f"{PULSE_RUNTIME_PATH}/native"
 PULSE_CLIENT_CONF = "/etc/pulse/client.conf"
+# libpulse parses exactly one client.conf: the user file, when present, shadows /etc, so
+# install writes both default-server and default-source into it.
+USER_PULSE_CLIENT_CONF = os.path.expanduser("~/.config/pulse/client.conf")
 RATE = 16000
 CHANNELS = 1
 SAMPLE_FORMAT = "s16le"
@@ -50,32 +57,8 @@ APT_PACKAGES = ["pulseaudio", "pulseaudio-utils", "sox", "libsox-fmt-pulse"]
 PLAYER_ROUTE = "/jupyterlab-audio-extension/player"
 TOKEN_ENV = ("JUPYTERHUB_API_TOKEN", "JPY_API_TOKEN", "JUPYTER_TOKEN")
 
-# PATH-first rec gate: a /bin/sh shim that refuses a PulseAudio recording while the
-# extension's capture heartbeat is missing or older than REC_GATE_STALE_MS.
-REC_GATE_PATH = "/usr/local/bin/rec"
-REC_GATE_SENTINEL = "jupyterlab_audio rec gate"
-REC_GATE_STALE_MS = 500
-REC_GATE_TEMPLATE = """#!/bin/sh
-# jupyterlab_audio rec gate - written by `jupyterlab_audio install`; do not edit.
-# Refuses a PulseAudio recording while the capture heartbeat is missing or stale.
-REAL='{real}'
-MARKER='{marker}'
-case "$1" in
-  --version|--help|-h) exec "$REAL" "$@" ;;
-esac
-if [ "$AUDIODRIVER" = pulseaudio ]; then
-  stamp=$(cat "$MARKER" 2>/dev/null)
-  case "$stamp" in
-    ''|*[!0-9]*) stamp=0 ;;
-  esac
-  now=$(($(date +%s%N)/1000000))
-  if [ $((now - stamp)) -gt {stale} ]; then
-    echo 'rec: microphone capture is not running - enable the microphone in the JupyterLab status bar before recording' >&2
-    exit 1
-  fi
-fi
-exec "$REAL" "$@"
-"""
+# A rec gate an older version installed; removed when its sentinel matches.
+OLD_REC_GATE_PATH = "/usr/local/bin/rec"
 
 # ------------------------------------------------------------------------------ colour
 
@@ -170,18 +153,51 @@ def _package_checks() -> list:
     ]
 
 
+def _client_conf_path() -> str:
+    """The one client.conf libpulse reads: PULSE_CLIENTCONFIG, else the user file when it
+    exists, else /etc/pulse/client.conf."""
+    override = os.environ.get("PULSE_CLIENTCONFIG")
+    if override:
+        return override
+    if os.path.exists(USER_PULSE_CLIENT_CONF):
+        return USER_PULSE_CLIENT_CONF
+    return PULSE_CLIENT_CONF
+
+
+def _client_conf_scan(lines) -> dict:
+    """The values libpulse applies.
+
+    libpulse stops at the first line that is not blank, a '#'/';' comment, a '[section]',
+    a '.directive' or a 'key = value'; the last value wins."""
+    values = {}
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped[0] in "#;[" or stripped.startswith("."):
+            continue
+        if "=" not in stripped:
+            return values
+        key, value = stripped.split("=", 1)
+        values[key.strip()] = value.strip()
+    return values
+
+
 def _client_conf_has_default_server() -> bool:
     try:
-        with open(PULSE_CLIENT_CONF, encoding="utf-8") as handle:
-            return any(
-                line.strip().startswith("default-server")
-                and "default-server" in line
-                and not line.strip().startswith(";")
-                and not line.strip().startswith("#")
-                for line in handle
-            )
+        with open(_client_conf_path(), encoding="utf-8") as handle:
+            values = _client_conf_scan(handle)
     except OSError:
         return False
+    return values.get("default-server") == f"unix:{PULSE_SOCKET}"
+
+
+def _client_conf_has_default_source() -> bool:
+    """True when the effective client.conf pins the default source to voicein."""
+    try:
+        with open(_client_conf_path(), encoding="utf-8") as handle:
+            values = _client_conf_scan(handle)
+    except OSError:
+        return False
+    return values.get("default-source") == SOURCE_NAME
 
 
 def _is_fifo(path: str) -> bool:
@@ -196,11 +212,6 @@ def _daemon_running() -> bool:
     return rc == 0
 
 
-def _source_loaded() -> bool:
-    _, sources = _pactl("list", "short", "sources")
-    return SOURCE_NAME in sources
-
-
 def _sink_loaded() -> bool:
     _, sinks = _pactl("list", "short", "sinks")
     return SPEAKER_SINK_NAME in sinks
@@ -211,46 +222,18 @@ def _suspend_on_idle_loaded() -> bool:
     return "module-suspend-on-idle" in modules
 
 
-def _real_rec() -> str:
-    """The first executable rec on PATH whose realpath is not the gate itself."""
-    for directory in os.environ.get("PATH", "").split(os.pathsep):
-        candidate = os.path.join(directory or ".", "rec")
-        if (
-            os.access(candidate, os.X_OK)
-            and os.path.realpath(candidate) != os.path.realpath(REC_GATE_PATH)
-        ):
-            return candidate
-    return ""
-
-
-def _render_rec_gate(sink: str, real: str) -> str:
-    """The gate script for this sink; it reads the marker beside the sink FIFO."""
-    marker = os.path.join(os.path.dirname(sink), CAPTURE_MARKER_NAME)
-    return REC_GATE_TEMPLATE.format(real=real, marker=marker, stale=REC_GATE_STALE_MS)
-
-
 def _is_our_gate(path: str) -> bool:
-    """True when the file at path is the rec gate this CLI writes."""
+    """True when the file at path is the rec gate an older install wrote."""
     try:
         with open(path, "rb") as handle:
-            return REC_GATE_SENTINEL.encode("ascii") in handle.read()
+            return b"jupyterlab_audio rec gate" in handle.read()
     except OSError:
         return False
 
 
-def _rec_gate_installed() -> bool:
-    """True when rec on PATH resolves to the gate this CLI installs."""
-    found = shutil.which("rec")
-    return (
-        bool(found)
-        and os.path.realpath(found) == os.path.realpath(REC_GATE_PATH)
-        and _is_our_gate(REC_GATE_PATH)
-    )
-
-
 def _start_pulse_and_source(sink: str, dry: bool) -> None:
-    """Start the userspace PulseAudio daemon (if needed) and expose the pipe-source and the
-    pipe-sink."""
+    """Start the userspace PulseAudio daemon (if needed) and expose the speaker pipe-sink;
+    the source guardian owns the capture source."""
     if not dry and _daemon_running():
         print("  PulseAudio already running")
     else:
@@ -267,34 +250,6 @@ def _start_pulse_and_source(sink: str, dry: bool) -> None:
             ],
             dry=dry,
         )
-    if not dry and _source_loaded():
-        print(f"  source '{SOURCE_NAME}' already loaded")
-    else:
-        # A FIFO with no voicein loaded was left by a daemon killed without unloading the
-        # source; module-pipe-source refuses an existing path.
-        if _is_fifo(sink):
-            _run(["rm", "-f", sink], dry=dry)
-        _run(
-            [
-                "pactl",
-                "load-module",
-                "module-pipe-source",
-                f"source_name={SOURCE_NAME}",
-                f"file={sink}",
-                f"format={SAMPLE_FORMAT}",
-                f"rate={RATE}",
-                f"channels={CHANNELS}",
-            ],
-            dry=dry,
-        )
-        # The loopback keeps voicein reading the FIFO while nothing records, so no old
-        # audio waits in the pipe for the next /voice recording.
-        _run(["pactl", "load-module", "module-null-sink", "sink_name=voicedrain"], dry=dry)
-        _run(
-            ["pactl", "load-module", "module-loopback", f"source={SOURCE_NAME}", "sink=voicedrain"],
-            dry=dry,
-        )
-    _run(["pactl", "set-default-source", SOURCE_NAME], dry=dry)
     speaker = os.path.join(os.path.dirname(sink), SPEAKER_FIFO_NAME)
     if not dry and _sink_loaded():
         print(f"  sink '{SPEAKER_SINK_NAME}' already loaded")
@@ -317,13 +272,6 @@ def _start_pulse_and_source(sink: str, dry: bool) -> None:
             dry=dry,
         )
     _run(["pactl", "set-default-sink", SPEAKER_SINK_NAME], dry=dry)
-    # A new default sink also takes the voicein loopback off voicedrain, which would play the
-    # microphone in the tab and keep voiceout from going idle; move it back.
-    if not dry:
-        _, inputs = _pactl("list", "short", "sink-inputs")
-        for ln in inputs.splitlines():
-            if "module-loopback.c" in ln:
-                _run(["pactl", "move-sink-input", ln.split()[0], "voicedrain"])
     # An idle sink is suspended after 5 s, so the pipe-sink writes nothing while nothing plays.
     if dry or not _suspend_on_idle_loaded():
         _run(["pactl", "load-module", "module-suspend-on-idle"], dry=dry)
@@ -331,6 +279,241 @@ def _start_pulse_and_source(sink: str, dry: bool) -> None:
 
 def _stop_daemon() -> int:
     return _run(["pulseaudio", "--kill"])
+
+
+# --------------------------------------------------------------------------- guardian
+
+# The source guardian owns the capture source: it loads module-pipe-source voicein while
+# the extension's capture heartbeat is fresh and unloads it when capture stops. The pin in
+# the user client.conf makes every reader's default source voicein, so a reader started
+# while no capture runs fails with "No such entity" instead of blocking on a monitor.
+GUARDIAN_POLL_S = 0.1
+GUARDIAN_STALE_MS = 500
+GUARDIAN_PID_NAME = ".guardian.pid"
+GUARDIAN_LOG_NAME = ".guardian.log"
+
+
+def _capture_active(sink: str) -> bool:
+    """True when the capture heartbeat beside the sink is fresh (<= GUARDIAN_STALE_MS)."""
+    marker = os.path.join(os.path.dirname(sink) or "/", CAPTURE_MARKER_NAME)
+    try:
+        with open(marker, encoding="ascii") as handle:
+            stamp = int(handle.read().strip())
+    except (OSError, ValueError):
+        return False
+    return int(time.time() * 1000) - stamp <= GUARDIAN_STALE_MS
+
+
+def _guardian_pid_path(sink: str) -> str:
+    """The guardian pidfile beside the sink FIFO."""
+    return os.path.join(os.path.dirname(sink) or "/", GUARDIAN_PID_NAME)
+
+
+def _guardian_running(sink: str) -> bool:
+    """True when the pidfile names a live process that holds the guardian lock.
+
+    The pid is only a fast negative: a reused or zombie pid passes os.kill, so the
+    guardian's own flock decides ownership."""
+    import fcntl
+
+    path = _guardian_pid_path(sink)
+    try:
+        with open(path, encoding="ascii") as handle:
+            pid = int(handle.read().strip())
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return False
+    try:
+        with open(path, encoding="ascii") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True  # EWOULDBLOCK: the live process holds the guardian lock
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        return False
+    return False
+
+
+def _guardian_log(sink: str, message: str) -> None:
+    """Append one transition line to the guardian log beside the sink."""
+    path = os.path.join(os.path.dirname(sink) or "/", GUARDIAN_LOG_NAME)
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+
+
+def _start_guardian(sink: str) -> bool:
+    """Spawn the detached guardian unless its pidfile names a live process."""
+    if _guardian_running(sink):
+        print("  source guardian already running")
+        return True
+    log_path = os.path.join(os.path.dirname(sink) or "/", GUARDIAN_LOG_NAME)
+    try:
+        with open(log_path, "a", encoding="utf-8") as log:
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "jupyterlab_audio_extension.cli",
+                    "guardian",
+                    "--sink-path",
+                    sink,
+                ],
+                env=_pulse_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                start_new_session=True,
+            )
+    except OSError as exc:
+        print(f"  cannot start the source guardian: {exc}")
+        return False
+    for _ in range(50):
+        if _guardian_running(sink):
+            print("  source guardian running")
+            return True
+        time.sleep(GUARDIAN_POLL_S)
+    print(f"  source guardian did not start - see {log_path}")
+    return False
+
+
+def _stop_guardian(sink: str) -> int:
+    """Stop the guardian named by the pidfile and clear a stale pidfile."""
+    if not _guardian_running(sink):
+        try:
+            os.unlink(_guardian_pid_path(sink))
+        except OSError:
+            pass
+        print("  source guardian is not running")
+        return 0
+    try:
+        with open(_guardian_pid_path(sink), encoding="ascii") as handle:
+            pid = int(handle.read().strip())
+        os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+    for _ in range(50):
+        if not _guardian_running(sink):
+            break
+        time.sleep(GUARDIAN_POLL_S)
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        os.unlink(_guardian_pid_path(sink))
+    except OSError:
+        pass
+    print("  source guardian stopped")
+    return 0
+
+
+def _guardian_tick(sink: str) -> None:
+    """Reconcile the module table with the capture heartbeat.
+
+    pactl runs once per tick for the module table; load, unload and default commands run
+    only on transitions. The loopback is loaded only once voicein exists, and every
+    loopback naming voicein is unloaded before the source itself.
+    """
+    active = _capture_active(sink)
+    _, modules = _pactl("list", "short", "modules")
+    lines = modules.splitlines()
+    sources = [
+        ln
+        for ln in lines
+        if "module-pipe-source" in ln and f"source_name={SOURCE_NAME}" in ln
+    ]
+    loopbacks = [
+        ln for ln in lines if "module-loopback" in ln and f"source={SOURCE_NAME}" in ln
+    ]
+    drain = any("module-null-sink" in ln and "sink_name=voicedrain" in ln for ln in lines)
+    if not active:
+        for ln in loopbacks:
+            _pactl("unload-module", ln.split()[0])
+            _guardian_log(sink, f"unloaded loopback {ln.split()[0]}")
+        for ln in sources:
+            _pactl("unload-module", ln.split()[0])
+            _guardian_log(sink, f"unloaded source '{SOURCE_NAME}'")
+        return
+
+    changed = False
+    loaded = bool(sources)
+    if not sources:
+        # A loopback naming a missing voicein is bound to some other source; unload it
+        # before the reload so the one loaded after the source binds to voicein.
+        for ln in loopbacks:
+            _pactl("unload-module", ln.split()[0])
+            _guardian_log(sink, f"unloaded orphan loopback {ln.split()[0]}")
+        loopbacks = []
+        # A FIFO left by a daemon killed without unloading the source blocks the reload;
+        # module-pipe-source refuses an existing path.
+        if _is_fifo(sink):
+            try:
+                os.unlink(sink)
+                _guardian_log(sink, f"removed leftover FIFO {sink}")
+            except OSError:
+                pass
+        rc, _ = _pactl(
+            "load-module",
+            "module-pipe-source",
+            f"source_name={SOURCE_NAME}",
+            f"file={sink}",
+            f"format={SAMPLE_FORMAT}",
+            f"rate={RATE}",
+            f"channels={CHANNELS}",
+        )
+        if rc == 0:
+            loaded = True
+            changed = True
+            _guardian_log(sink, f"loaded source '{SOURCE_NAME}' at {sink}")
+    if loaded:
+        if (
+            not drain
+            and _pactl("load-module", "module-null-sink", "sink_name=voicedrain")[0] == 0
+        ):
+            changed = True
+            _guardian_log(sink, "loaded sink voicedrain")
+        if not loopbacks and _pactl(
+            "load-module", "module-loopback", f"source={SOURCE_NAME}", "sink=voicedrain"
+        )[0] == 0:
+            changed = True
+            _guardian_log(sink, "loaded the loopback to voicedrain")
+        for ln in loopbacks[1:]:
+            _pactl("unload-module", ln.split()[0])
+            _guardian_log(sink, f"unloaded duplicate loopback {ln.split()[0]}")
+    if changed:
+        _pactl("set-default-source", SOURCE_NAME)
+
+
+def cmd_guardian(args) -> int:
+    """Run the source guardian loop until killed (hidden subcommand)."""
+    import fcntl
+
+    sink = args.sink_path
+    pid_path = _guardian_pid_path(sink)
+    try:
+        lock = open(pid_path, "a+", encoding="ascii")
+    except OSError:
+        return 1
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return 0  # another guardian owns this sink
+    lock.seek(0)
+    lock.truncate()
+    lock.write(str(os.getpid()))
+    lock.flush()
+    _guardian_log(sink, "guardian started")
+    while True:
+        _guardian_tick(sink)
+        time.sleep(GUARDIAN_POLL_S)
 
 
 # --------------------------------------------------------------------------- install
@@ -368,40 +551,69 @@ def _install_packages(dry: bool) -> bool:
     return failed or rc != 0
 
 
-def _install_rec_gate(sink: str, dry: bool) -> int:
-    """Install the PATH-first rec gate; refuse to overwrite a file that is not ours."""
-    if not dry and os.path.exists(REC_GATE_PATH) and not _is_our_gate(REC_GATE_PATH):
-        print(
-            f"  {REC_GATE_PATH} exists and is not the audio rec gate - "
-            "refusing to overwrite it"
-        )
-        return 1
+def _install_client_pin(dry: bool) -> int:
+    """Write the managed [options] block into the effective client.conf.
 
-    real = _real_rec()
+    libpulse parses exactly one client.conf, so the block carries default-server as well as
+    default-source; a user file with only the pin would shadow the system default-server.
+    The block goes first and a preserved default-server/default-source line is commented out,
+    so no later line overrides the pin; the block is replaced, so install is idempotent."""
+    block = (
+        "# BEGIN jupyterlab_audio\n"
+        "[options]\n"
+        f"default-server = unix:{PULSE_SOCKET}\n"
+        f"default-source = {SOURCE_NAME}\n"
+        "# END jupyterlab_audio\n"
+    )
+    path = os.environ.get("PULSE_CLIENTCONFIG") or USER_PULSE_CLIENT_CONF
     if dry:
-        _run(["install", "-m", "0755", "<rec gate>", REC_GATE_PATH], dry=True, sudo=True)
+        print(f"  $ write the managed jupyterlab_audio block to {path}:")
+        for line in block.splitlines():
+            print(f"      {line}")
         return 0
-    if not real:
-        print("  no real rec on PATH to wrap - install sox (step 1) and run install again")
-        return 1
-
-    rendered = _render_rec_gate(sink, real)
-    fd, tmp = tempfile.mkstemp(prefix="rec-gate.")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(rendered)
-        rc = _run(["install", "-m", "0755", tmp, REC_GATE_PATH], sudo=True)
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-    if rc == 0:
-        print(
-            "  a recording with the microphone off exits 1 instead of hanging "
-            "when /usr/local/bin precedes /usr/bin on PATH"
-        )
-    return rc
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, encoding="utf-8") as handle:
+            original = handle.read()
+    except OSError:
+        original = ""
+    kept = []
+    inside = False
+    for line in original.splitlines(keepends=True):
+        if line.strip() == "# BEGIN jupyterlab_audio":
+            inside = True
+            continue
+        if line.strip() == "# END jupyterlab_audio":
+            inside = False
+            continue
+        if not inside:
+            key = line.split("=", 1)[0].strip()
+            if key in ("default-server", "default-source"):
+                print(f"  commented out {key} in {path} - the managed block sets it")
+                line = "# " + line
+            kept.append(line)
+    text = "".join(kept)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(block + text)
+    except OSError as exc:
+        print(f"  cannot write {path}: {exc}")
+        return 1
+    print(f"  pinned default-server and default-source = {SOURCE_NAME} in {path}")
+    return 0
+
+
+def _remove_old_rec_gate(dry: bool) -> int:
+    """Remove the rec wrapper an older install wrote; never touch a foreign file."""
+    path = OLD_REC_GATE_PATH
+    if not os.path.exists(path):
+        return 0
+    if not _is_our_gate(path):
+        print(f"  {path} exists and is not the audio rec gate - leaving it")
+        return 1
+    return _run(["rm", "-f", path], dry=dry, sudo=True)
 
 
 def cmd_install(args) -> int:
@@ -444,8 +656,9 @@ def cmd_install(args) -> int:
     print(f"\n4) Point the extension at the sink in {cfg}")
     _write_sink_config(cfg, sink, dry)
 
-    print("\n5) Install the rec gate (refuses recordings while the microphone is off)")
-    failed |= _install_rec_gate(sink, dry) != 0
+    print("\n5) Pin the default source and remove the old rec gate")
+    failed |= _install_client_pin(dry) != 0
+    failed |= _remove_old_rec_gate(dry) != 0
 
     if failed:
         print("\n" + _c("install failed - fix the errors above and run install again.", "red"))
@@ -472,8 +685,10 @@ def cmd_install(args) -> int:
 
 
 def _component_checks(sink: str, *, pin_server: bool = False) -> list:
-    """The rows after the package checks: the runtime dir, both FIFOs, the daemon, its
-    source and sink with the defaults, client.conf and AUDIODRIVER."""
+    """The rows after the package checks: the runtime dir, the FIFOs, the daemon and the
+    source guardian, the source and sink with the defaults, the client configs and
+    AUDIODRIVER. The voicein rows depend on whether a tab currently captures: the guardian
+    loads the source while capture runs and removes it afterwards."""
     sink_dir = os.path.dirname(sink) or "/"
     speaker = os.path.join(os.path.dirname(sink), SPEAKER_FIFO_NAME)
     pin = {"pin_server": True} if pin_server else {}
@@ -490,21 +705,32 @@ def _component_checks(sink: str, *, pin_server: bool = False) -> list:
             default_sink = ln.split(":", 1)[1].strip()
 
     # The source is only functionally connected when its backing FIFO is a real FIFO; a
-    # loaded module against a missing or non-FIFO path must never read green.
+    # loaded module against a missing or non-FIFO path must never read green. While no
+    # capture runs, the absence of the source and its FIFO is the correct state.
+    active = _capture_active(sink)
     fifo_ok = _is_fifo(sink)
+    source_ok = (SOURCE_NAME in sources) and fifo_ok
+    if not active:
+        fifo_ok = True
+        source_ok = not source_ok
+    default_source_ok = (
+        default_source == SOURCE_NAME if active else default_source != SOURCE_NAME
+    )
     speaker_ok = _is_fifo(speaker)
 
     return [
         (f"runtime dir {sink_dir}", os.path.isdir(sink_dir),
          f"sudo install -d -m 0755 -o $(id -un) -g $(id -gn) {sink_dir}"),
         (f"FIFO {sink}", fifo_ok,
-         "created by module-pipe-source: jupyterlab_audio start"),
+         "created by module-pipe-source while capture runs: jupyterlab_audio start -d"),
         ("PulseAudio daemon reachable", rc_info == 0,
          "jupyterlab_audio start"),
-        (f"source '{SOURCE_NAME}' connected", (SOURCE_NAME in sources) and fifo_ok,
-         "jupyterlab_audio start"),
-        (f"default source is '{SOURCE_NAME}'", default_source == SOURCE_NAME and fifo_ok,
-         f"jupyterlab_audio start  (or: pactl set-default-source {SOURCE_NAME})"),
+        ("source guardian running", _guardian_running(sink),
+         "jupyterlab_audio start -d"),
+        (f"source '{SOURCE_NAME}' connected", source_ok,
+         "jupyterlab_audio start -d  (the guardian loads it while capture runs)"),
+        (f"default source is '{SOURCE_NAME}'", default_source_ok,
+         "jupyterlab_audio start -d  (the guardian sets it while capture runs)"),
         (f"speaker FIFO {speaker}", speaker_ok,
          "created by module-pipe-sink: jupyterlab_audio start"),
         (f"sink '{SPEAKER_SINK_NAME}' connected", (SPEAKER_SINK_NAME in sinks) and speaker_ok,
@@ -512,11 +738,12 @@ def _component_checks(sink: str, *, pin_server: bool = False) -> list:
         (f"default sink is '{SPEAKER_SINK_NAME}'", default_sink == SPEAKER_SINK_NAME and speaker_ok,
          f"jupyterlab_audio start  (or: pactl set-default-sink {SPEAKER_SINK_NAME})"),
         ("default-server in client.conf", _client_conf_has_default_server(),
-         f'echo "default-server = unix:{PULSE_SOCKET}" | sudo tee -a {PULSE_CLIENT_CONF}'),
+         "jupyterlab_audio install"),
+        ("default-source pin in ~/.config/pulse/client.conf",
+         _client_conf_has_default_source(),
+         "jupyterlab_audio install"),
         ("AUDIODRIVER=pulseaudio in this env", os.environ.get("AUDIODRIVER") == "pulseaudio",
          "export AUDIODRIVER=pulseaudio  (must be set in the claude process)"),
-        ("rec gate first on PATH", _rec_gate_installed(),
-         "jupyterlab_audio install; keep /usr/local/bin before /usr/bin on PATH"),
     ]
 
 
@@ -700,10 +927,12 @@ def cmd_start(args) -> int:
     sink = args.sink_path
     print(f"Starting PulseAudio voice bridge (source '{SOURCE_NAME}' -> {sink})")
     _start_pulse_and_source(sink, dry=False)
-    if not _daemon_running() or not _source_loaded() or not _sink_loaded():
+    if _daemon_running() and _sink_loaded():
+        _start_guardian(sink)
+    if not _daemon_running() or not _sink_loaded() or not _guardian_running(sink):
         print(
-            f"Failed to start the PulseAudio daemon or load source '{SOURCE_NAME}' "
-            f"or sink '{SPEAKER_SINK_NAME}' - run: jupyterlab_audio validate"
+            f"Failed to start the PulseAudio daemon, load sink '{SPEAKER_SINK_NAME}' "
+            "or start the source guardian - run: jupyterlab_audio validate"
         )
         return 1
     try:
@@ -712,24 +941,24 @@ def cmd_start(args) -> int:
         pass  # no stop marker to clear
     if args.detached:
         print(
-            "Daemon running (detached). Stop it with: "
+            "Daemon and source guardian running (detached). Stop them with: "
             "jupyterlab_audio stop"
         )
         return 0
     print("Daemon running. Press Ctrl-C to stop.")
     try:
-        import time
-
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:
         print("\nStopping...")
+        _stop_guardian(sink)
         if _stop_daemon() == 0:
             _record_shutdown(sink)
     return 0
 
 
 def cmd_stop(args) -> int:
+    _stop_guardian(args.sink_path)
     if not _daemon_running():
         print("PulseAudio daemon is not running.")
         _record_shutdown(args.sink_path)
@@ -969,6 +1198,17 @@ def cmd_player_action(args) -> int:
 
 
 def main(argv=None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    # The guardian is started by `start`; dispatch it before argparse so it never appears
+    # in --help (Python 3.14 prints a SUPPRESS subparser help literally).
+    if argv and argv[0] == "guardian":
+        guardian = argparse.ArgumentParser(prog="jupyterlab_audio guardian")
+        guardian.add_argument(
+            "--sink-path", default=DEFAULT_SINK_PATH, help="FIFO path (default: %(default)s)"
+        )
+        return cmd_guardian(guardian.parse_args(argv[1:]))
+
     raw = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(
         prog="jupyterlab_audio",
@@ -977,13 +1217,14 @@ def main(argv=None) -> int:
         epilog="exit codes:\n"
         "  0  success\n"
         "  1  validate found a missing component, status found a missing row, start did not\n"
-        "     load voicein or voiceout, stop failed, or a command that install runs failed,\n"
-        "     or install found a required package missing and no apt-get on PATH, or a\n"
-        "     player request was refused or the server was unreachable\n"
+        "     bring up the daemon, the speaker sink or the source guardian, stop failed, or a\n"
+        "     command that install runs failed, or install found a required package missing\n"
+        "     and no apt-get on PATH, or a player request was refused or the server was\n"
+        "     unreachable\n"
         "  2  unknown command or flag (usage)\n"
         "\n"
-        "stop kills the PulseAudio daemon; player stop ends playback and leaves the daemon;\n"
-        "status only reads and changes nothing.\n"
+        "stop stops the source guardian and kills the PulseAudio daemon; player stop ends\n"
+        "playback and leaves the daemon; status only reads and changes nothing.\n"
         "\n"
         "environment:\n"
         "  NO_COLOR, TERM  no status colour when NO_COLOR is set, TERM is dumb or the output\n"
@@ -998,10 +1239,11 @@ def main(argv=None) -> int:
         help="install and configure the audio plumbing",
         description="Install pulseaudio, pulseaudio-utils, sox and libsox-fmt-pulse with apt-get\n"
         "(through sudo when not root, which asks for a password), create the directory of\n"
-        "--sink-path, and add default-server to /etc/pulse/client.conf and\n"
+        "--sink-path, add default-server to /etc/pulse/client.conf, pin default-server and\n"
+        "default-source = voicein in ~/.config/pulse/client.conf and add\n"
         "c.AudioCapture.sink_path to ~/.jupyter/jupyter_server_config.py where missing.\n"
-        "Does not start the daemon. Prints each command it runs, then the next steps when no\n"
-        "step failed.",
+        "Removes the rec gate an older version installed. Does not start the daemon. Prints\n"
+        "each command it runs, then the next steps when no step failed.",
         epilog="examples:\n"
         "  jupyterlab_audio install --dry-run\n"
         "  jupyterlab_audio install",
@@ -1019,10 +1261,11 @@ def main(argv=None) -> int:
         "validate",
         help="verify components and print how to configure them",
         description="Check every component of the audio bridge and change nothing: the programs, the\n"
-        "directory and FIFO of --sink-path, the microphone source voicein, the speaker FIFO\n"
-        "and sink voiceout, the default source and sink, default-server in\n"
-        "/etc/pulse/client.conf and AUDIODRIVER=pulseaudio in this environment. Prints\n"
-        "[ OK ] or [MISS] per check, how to fix each missing one and the\n"
+        "directory and FIFO of --sink-path, the source guardian, the microphone source\n"
+        "voicein, the speaker FIFO and sink voiceout, the default source and sink, and the\n"
+        "client configs. The voicein rows depend on whether a tab currently captures: the\n"
+        "source must exist while capture runs and be absent otherwise. Prints [ OK ] or\n"
+        "[MISS] per check, how to fix each missing one and the\n"
         "c.AudioCapture.sink_path line. Exits 1 when a component is missing.",
         epilog="examples:\n"
         "  jupyterlab_audio validate\n"
@@ -1043,10 +1286,11 @@ def main(argv=None) -> int:
         description="Print one read-only report and change nothing: the installed distribution and\n"
         "its version, the required software with an example apt and conda command for each\n"
         "missing package, the runtime dir, the sink and speaker FIFOs, the PulseAudio daemon,\n"
-        "the voicein source and voiceout sink with the default source and sink, default-server\n"
-        "in /etc/pulse/client.conf and AUDIODRIVER=pulseaudio. Prints [ OK ] or [MISS] per row\n"
-        "and how to fix each missing one. Exits 1 when a row is missing; --json prints the\n"
-        "same report as JSON.",
+        "the source guardian, the voicein source and voiceout sink with the default source\n"
+        "and sink, the client configs and AUDIODRIVER=pulseaudio. The voicein rows depend on\n"
+        "whether a tab currently captures: the source must exist while capture runs and be\n"
+        "absent otherwise. Prints [ OK ] or [MISS] per row and how to fix each missing one.\n"
+        "Exits 1 when a row is missing; --json prints the same report as JSON.",
         epilog="examples:\n"
         "  jupyterlab_audio status\n"
         "  jupyterlab_audio status --json",
@@ -1062,13 +1306,15 @@ def main(argv=None) -> int:
 
     p_start = sub.add_parser(
         "start",
-        help="start the PulseAudio daemon and expose the pipe-source and pipe-sink",
-        description="Start the userspace PulseAudio daemon unless it runs, then load what is missing:\n"
-        "the microphone source voicein, which reads the FIFO at --sink-path, and the speaker\n"
-        "sink voiceout, which writes speaker.fifo in the same directory and plays in every\n"
-        "open JupyterLab tab; both become the defaults. Run it again after every container\n"
-        "restart. Without -d it waits until Ctrl-C, which stops the daemon. Prints each\n"
-        "command it runs; exits 1 when voicein or voiceout did not load.",
+        help="start the daemon, the speaker sink and the source guardian",
+        description="Start the userspace PulseAudio daemon unless it runs, load the speaker sink\n"
+        "voiceout, which writes speaker.fifo in the same directory and plays in every open\n"
+        "JupyterLab tab, make it the default sink and start the source guardian. While a tab\n"
+        "captures, the guardian loads the microphone source voicein, which reads the FIFO at\n"
+        "--sink-path, and makes it the default source; it removes the source when capture\n"
+        "stops. Run it again after every container restart. Without -d it waits until Ctrl-C,\n"
+        "which stops the guardian and the daemon. Prints each command it runs; exits 1 when\n"
+        "the daemon, the sink or the guardian is not up.",
         epilog="examples:\n"
         "  jupyterlab_audio start -d\n"
         "  jupyterlab_audio start -d --sink-path /run/voice/pulseaudio.fifo",
@@ -1087,10 +1333,11 @@ def main(argv=None) -> int:
 
     p_stop = sub.add_parser(
         "stop",
-        help="kill the running PulseAudio daemon",
-        description="Kill the PulseAudio daemon. The microphone source voicein and the speaker sink\n"
-        "voiceout go with it: programs in the container record and play nothing. This cannot\n"
-        "be undone without start. Prints whether the daemon was running.",
+        help="stop the source guardian and kill the PulseAudio daemon",
+        description="Stop the source guardian, then kill the PulseAudio daemon. The microphone\n"
+        "source voicein and the speaker sink voiceout go with it: programs in the container\n"
+        "record and play nothing. This cannot be undone without start. Prints whether the\n"
+        "daemon was running.",
         epilog="examples:\n  jupyterlab_audio stop",
         formatter_class=raw,
     )
@@ -1111,7 +1358,7 @@ def main(argv=None) -> int:
         "JUPYTER_SERVER_ROOT, and authenticates with JUPYTERHUB_API_TOKEN, JPY_API_TOKEN,\n"
         "JUPYTER_TOKEN or that server's record. Audibility needs a connected JupyterLab\n"
         "tab. player stop ends playback and leaves the PulseAudio daemon; the top-level\n"
-        "stop kills the daemon.",
+        "stop stops the source guardian and kills the daemon.",
         epilog="examples:\n"
         "  jupyterlab_audio player status\n"
         "  jupyterlab_audio player play a.wav\n"

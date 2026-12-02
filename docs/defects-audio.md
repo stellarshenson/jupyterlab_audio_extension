@@ -60,6 +60,13 @@ Automated tests and the state they leave behind
   - root-cause: 2026-11-13T09:34:33Z @kj the fixture removes its mkdtemp directory with the lab-only trash-put command and has no path for a machine without it
   - log: 2026-11-13T09:34:33Z @kj added
   - log: 2026-11-13T09:41:17Z @kj closed
+- [x] `DEF-TEST-28-LIVE-BRIDGE` **make test drives the live audio bridge and unlinks its FIFO** - MAJOR; pytest test_pulse_integration writes cli.DEFAULT_SINK_PATH under /run/voice and calls _guardian_tick, which unlinks the live pulseaudio.fifo and loads/unloads voicein; make test therefore breaks the running bridge. The test must use the isolated pulse_server fixture and a temp sink.
+  - evidence: test_pulse_integration 3 passed on the isolated fixture; /run/voice inode/size/mtime unchanged; full make test 194 pytest and 95 jest passed with the live bridge untouched
+  - repro: run make test on the lab with the bridge up; /run/voice/pulseaudio.fifo is unlinked and voicein is toggled
+  - test-tags: UNIT, INTEGRATION
+  - root-cause: 2026-12-02T09:29:03Z @kj the lifecycle helpers use cli.DEFAULT_SINK_PATH instead of the fixture's temp sink
+  - log: 2026-12-02T09:29:03Z @kj added
+  - log: 2026-12-02T11:17:44Z @kj closed: fixed: test_pulse_integration drives the pulse_server fixture and a temp sink
 
 ## Server bridge `BRIDGE`
 
@@ -180,6 +187,7 @@ jupyterlab_audio install, start, stop and validate
   - log: 2026-11-06T16:30:02Z @kj coded LEFTOVER-FIFO
   - log: 2026-11-11T23:47:55Z @kj amended text "after a container restart the old FIFO is still at the sink path (/run here is on the overlay root, not tmpfs); start then fails to load voicein because module-pipe-source refuses an existing path, yet exits 0; `jupyterlab_voice_capture_extension/cli.py`" -> "after a container restart the old FIFO is still at the sink path (/run here is on the overlay root, not tmpfs); start then fails to load voicein because module-pipe-source refuses an existing path, yet exits 0; `jupyterlab_audio_extension/cli.py`"; reason: module renamed
   - log: 2026-11-11T23:47:55Z @kj edited repro "stop the daemon without unloading the source (or restart the container), run jupyterlab_voice_capture start -d; exit 0, pactl shows no voicein" -> "stop the daemon without unloading the source (or restart the container), run jupyterlab_audio start -d; exit 0, pactl shows no voicein"; reason: CLI renamed from jupyterlab_voice_capture to jupyterlab_audio
+  - log: 2026-12-02T01:21:49Z @kj superseded: start no longer loads voicein; the source guardian removes a leftover FIFO before loading it
 - [x] `DEF-CLI-14-FALSE-DONE` **install prints Done after a failed command** - MINOR; after apt-get update, apt-get install, install -d or the client.conf write fails, install still prints 'Done. install does not start the daemon. Next steps:' and the start -d step; it exits 1; `jupyterlab_audio_extension/cli.py`
   - evidence: test_install_prints_done_only_when_no_step_failed red on the old code ('Done.' printed after apt-get update returned 100, failure line missing), green after the fix; test_cli.py 30 passed
   - repro: cli._run patched to return 100 for apt-get update, config and sink dir in a temp dir, run install: 'Done.' and the next steps, rc 1
@@ -315,3 +323,16 @@ Recording from the voicein virtual source with SoX rec while the browser capture
   - log: 2026-12-01T21:23:10Z @kj added
   - log: 2026-12-01T21:56:47Z @kj root-cause updated "2026-12-01T21:23:10Z @kj cause unknown; reproduce against a sandboxed PulseAudio daemon first" -> "no daemon-side state fails a recording: unloading voicein falls back to a monitor that records silence with exit 0, suspending it blocks the recorder, a keeper writer records silence, and only a down daemon fails, which kills playback; the recorder itself must refuse (measured: T1 unload 2.067 s exit 0, 64044 bytes, amplitude 0.000000; T3 idle suspension 2.081 s exit 0 silent; T4 manual suspend SIGKILL at 5.007 s, 0 bytes; K3 keeper writer 2.064 s exit 0, amplitude 0.000000; D daemon down exit 2 in 11 ms)"; reason: replace the unknown-cause placeholder with the measured mechanism
   - log: 2026-12-01T21:56:49Z @kj closed; reason: close DEF-REC-27-REC-HANG on the rec-hang gates.json acceptance run
+  - log: 2026-12-01T23:53:02Z @kj regressed as DEF-REC-27-REC-HANG-1
+- [x] `DEF-REC-27-REC-HANG-1` **rec hangs when the microphone is not enabled** - MAJOR; with the microphone not enabled, rec sound.wav starts and never returns, and the file receives no audio; it should fail with an exit code instead of hanging
+  - evidence: live mic-off rec exits 2 with No such entity in under 1 s and no file; mic-on records 2.0 s; no PATH wrapper; make test 194 pytest and 95 jest passed; Galata 30 passed 2 skipped
+  - test-tags: UNIT, MANUAL
+  - root-cause: 2026-12-02T01:21:49Z @kj the PATH rec gate was never installed on the live box; the rejected wrapper is replaced by the source-level mechanism - the user client.conf pins default-source to voicein and the CLI guardian unloads the source while no capture runs, so readers fail at connect
+  - root-cause: 2026-12-01T23:53:02Z @kj the gate was never placed in the live lab: /usr/local/bin/rec is absent, rec resolves to /usr/bin/rec, and the server process (pid 447, started at container boot) predates the heartbeat code; a pip upgrade runs neither step
+  - repro: fresh shell with AUDIODRIVER=pulseaudio, run rec audio.wav with the microphone off; it blocks, no key combination ends it, audio.wav stays 0 bytes
+  - log: 2026-12-01T23:53:02Z @kj regression of DEF-REC-27-REC-HANG: reported: rec audio.wav still hangs with the microphone off after the 1.0.62 upgrade; no key combination ends it
+  - log: 2026-12-01T23:53:02Z @kj edited repro added "fresh shell with AUDIODRIVER=pulseaudio, run rec audio.wav with the microphone off; it blocks, no key combination ends it, audio.wav stays 0 bytes"
+  - log: 2026-12-01T23:53:13Z @kj edited test-tags added "UNIT, MANUAL"
+  - log: 2026-12-01T23:56:45Z @kj attempted: PATH rec gate - user rejected it as a wrapper; every reader of the audio source must fail when the microphone is off, with no plumbing workaround
+  - log: 2026-12-02T01:21:50Z @kj implemented: client.conf pin and CLI source guardian; test_source_guardian.py 7 passed; awaiting live activation
+  - log: 2026-12-02T11:40:37Z @kj closed: fixed: live repro passes with the source-level mechanism
