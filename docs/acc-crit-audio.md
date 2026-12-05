@@ -867,6 +867,137 @@ Status bar controls that act on the player: play, pause and stop
   - mechanism: 2026-11-26T00:13:53Z @kj the page node is a flex column at 100% height with overflow hidden; .jp-AudioSettings-pageHead is flex none, 8px 16px padding, layout-color1 background and a 1px border-bottom; .jp-AudioSettings-body is flex 1 1 auto with min-height 0 and overflow auto, 16px 16px 20px padding around the 900px board and the footer
   - log: 2026-11-26T00:13:53Z @kj added
   - log: 2026-11-26T00:13:59Z @kj closed: implemented
+- [x] `ACC-CTRL-113-HANDLE` **Handle appears on a long hover** - HIGH; the pill shows a drag handle at its left edge, outside its outline, after the pointer rests on the pill for 600 ms; moving the pointer off the pill hides it again
+  - evidence: Galata pill_drag.spec.ts:190 ACC-CTRL-113-HANDLE passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: jest fake timers: pointerenter, handle absent at 599 ms and present at 600 ms; pointerleave hides it. Galata: hover the pill and see the left handle
+  - test-tags: UNIT, FUNCTIONAL
+  - log: 2026-12-04T01:55:45Z @kj added
+  - log: 2026-12-05T15:45:07Z @kj closed
+  - log: 2026-12-05T19:00:01Z @kj owner rejected review finding: handle hit area stays 8x18 px, not 24x24, so neighbours keep their full click area (2026-12-05)
+- [x] `ACC-CTRL-114-NO-SHIFT` **The handle takes no layout space** - MEDIUM; showing or hiding the handle moves neither the pill nor any status-bar item; the handle is drawn outside the pill and takes no layout space
+  - evidence: Galata pill_drag.spec.ts:238 ACC-CTRL-114-NO-SHIFT passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: Galata: record the pill and both neighbours' boxes before and after the 600 ms hover; all are equal
+  - test-tags: FUNCTIONAL
+  - log: 2026-12-04T01:55:45Z @kj added
+  - log: 2026-12-05T15:45:07Z @kj closed
+- [x] `ACC-CTRL-115-DRAG-MOVE` **Dragging moves the pill** - HIGH; dragging the handle moves the pill left or right along the status bar, and the pill stays inside the bar
+  - evidence: Galata pill_drag.spec.ts:270 ACC-CTRL-115-DRAG-MOVE passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: Galata: drag the handle 100 px right and left; the pill box follows and stays inside the bar
+  - test-tags: FUNCTIONAL
+  - log: 2026-12-04T01:55:45Z @kj added
+  - log: 2026-12-05T15:45:07Z @kj closed
+- [x] `ACC-CTRL-116-NO-ACTION` **A drag runs no control** - HIGH; a drag that starts on the handle runs no pill control: the microphone, play, pause and gear states stay unchanged
+  - evidence: Galata pill_drag.spec.ts:292 ACC-CTRL-116-NO-ACTION passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: Galata: drag the handle; the capture state, player state and all four control faces are unchanged
+  - test-tags: FUNCTIONAL
+  - log: 2026-12-04T01:55:45Z @kj added
+  - log: 2026-12-05T15:45:08Z @kj closed
+- [x] `ACC-CTRL-117-SNAP` **Snap to a neighbouring item** - MEDIUM; while the pill is dragged within 8 px of a neighbouring status-bar item, it snaps to the 8 px gap from that item; moving further frees the item's width and that item jumps into the freed space
+  - overridden-by: ACC-CTRL-129-MAGNET
+  - evidence: Galata pill_drag.spec.ts:350 ACC-CTRL-117/122-SNAP-SWAP passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: Galata: drag to within 8 px of the left neighbour, assert the 8 px gap; move further and assert the item jumps behind the pill
+  - test-tags: FUNCTIONAL
+  - log: 2026-12-04T01:55:45Z @kj added
+  - log: 2026-12-04T02:05:51Z @kj edited text "while the pill is dragged within 8 px of a neighbouring status-bar item, it snaps to the 8 px gap from that item; it leaves the snap only when the pointer moves beyond the 8 px threshold" -> "while the pill is dragged within 8 px of a neighbouring status-bar item, it snaps into the slot at the 8 px gap from that item; dragging further swaps places with that item"; test "Galata: drag to 4 px from the left neighbour, assert the 8 px gap; move past the threshold and assert free movement" -> "Galata: drag to 4 px from the left neighbour, assert the 8 px slot; drag further and assert the two exchange slots"; reason: the owner clarified the swap model: the snap lands in the slot, a further drag swaps
+  - log: 2026-12-04T02:39:59Z @kj edited text "while the pill is dragged within 8 px of a neighbouring status-bar item, it snaps into the slot at the 8 px gap from that item; dragging further swaps places with that item" -> "while the pill is dragged within 8 px of a neighbouring status-bar item, it snaps to the 8 px gap from that item; moving further frees the item's width and that item jumps into the freed space"; test "Galata: drag to 4 px from the left neighbour, assert the 8 px slot; drag further and assert the two exchange slots" -> "Galata: drag to within 8 px of the left neighbour, assert the 8 px gap; move further and assert the item jumps behind the pill"; reason: the final free-x model: the snap holds at the gap, further movement frees the item's width
+  - log: 2026-12-05T15:45:08Z @kj closed
+  - log: 2026-12-05T19:00:01Z @kj owner rejected review finding: an item appearing or reordering may snap an unattached pill by up to 8 px; behaviour kept (2026-12-05)
+- [x] `ACC-CTRL-118-REMEMBER` **The position is remembered globally** - HIGH; the x saved on drop is a JupyterLab user setting, so a page reload, a new browser tab and a new server session restore it in every workspace
+  - evidence: Galata pill_drag.spec.ts:455 and :476 ACC-CTRL-118-REMEMBER (reload, new tab) passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: jest: the drag stores the x in the setting and a fresh status widget places the pill there. Galata: drag, reload and open a new tab; the pill returns to the same x
+  - test-tags: UNIT, FUNCTIONAL
+  - log: 2026-12-04T01:55:45Z @kj added
+  - log: 2026-12-04T02:05:51Z @kj edited text "the x saved on drop is a JupyterLab user setting, so a page reload, a new browser tab and a new server session restore it in every workspace" -> "the slot saved on drop is a JupyterLab user setting, so a page reload, a new browser tab and a new server session restore it in every workspace"; test "jest: the drag stores the x in the setting and a fresh status widget places the pill at it. Galata: drag, reload and open a new tab; the pill returns to the same x" -> "jest: the drag stores the slot in the setting and a fresh status widget places the pill there. Galata: drag, reload and open a new tab; the pill returns to the same slot"; reason: the swap model remembers the slot, not a pixel x
+  - log: 2026-12-04T02:29:50Z @kj edited text "the slot saved on drop is a JupyterLab user setting, so a page reload, a new browser tab and a new server session restore it in every workspace" -> "the x saved on drop is a JupyterLab user setting, so a page reload, a new browser tab and a new server session restore it in every workspace"; test "jest: the drag stores the slot in the setting and a fresh status widget places the pill there. Galata: drag, reload and open a new tab; the pill returns to the same slot" -> "jest: the drag stores the x in the setting and a fresh status widget places the pill there. Galata: drag, reload and open a new tab; the pill returns to the same x"; reason: the free-x model saves the chosen x
+  - log: 2026-12-05T15:45:08Z @kj closed
+- [x] `ACC-CTRL-119-STAY` **The pill stays at its saved position** - HIGH; the pill stays at its saved x and never moves without a drag
+  - evidence: Galata pill_drag.spec.ts:494 ACC-CTRL-119-STAY passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: Galata: with stable items, reload twice; the pill x equals the saved x both times and nothing moves it without a drag
+  - test-tags: FUNCTIONAL
+  - log: 2026-12-04T01:55:46Z @kj added
+  - log: 2026-12-04T02:05:51Z @kj edited text "with enough room the pill never moves from the saved x without a drag" -> "the pill stays at its saved slot and never moves without a drag"; test "Galata: with room, reload twice; the pill x equals the saved x both times and nothing moves it without a drag" -> "Galata: with stable items, reload twice; the pill slot equals the saved slot both times and nothing moves it without a drag"; reason: the swap model remembers the slot, not a pixel x
+  - log: 2026-12-04T02:29:50Z @kj edited text "the pill stays at its saved slot and never moves without a drag" -> "the pill stays at its saved x and never moves without a drag"; test "Galata: with stable items, reload twice; the pill slot equals the saved slot both times and nothing moves it without a drag" -> "Galata: with stable items, reload twice; the pill x equals the saved x both times and nothing moves it without a drag"; reason: the free-x model saves the chosen x
+  - log: 2026-12-05T15:45:08Z @kj closed
+- [x] `ACC-CTRL-120-RESIZE` **A window resize keeps the saved x** - MEDIUM; resizing the window keeps the saved x: the pill is clamped into the bar without overwriting the saved x, and returns to that x when the room returns
+  - evidence: Galata pill_drag.spec.ts:513 ACC-CTRL-120-RESIZE and :549 630 px hide/show passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: Galata: save x, narrow the window, assert the clamped x and the unchanged saved x; widen and assert the saved x returns
+  - test-tags: UNIT, FUNCTIONAL
+  - log: 2026-12-04T01:55:46Z @kj added
+  - log: 2026-12-04T02:05:52Z @kj renamed code "CLAMP" -> "RESIZE"
+  - log: 2026-12-04T02:05:52Z @kj edited title "A lack of room clamps without saving" -> "A window resize keeps the saved slot"; text "when the bar has too little room the pill clamps to the nearest position that fits; the clamp is not saved, and the pill returns to the saved x when the room returns" -> "resizing the window does not change the saved slot; the pill keeps its place in the bar as the bar narrows and widens"; test "Galata: save x, narrow the window, assert the clamped x and the unchanged saved x; widen and assert the saved x returns" -> "Galata: save a slot, narrow and widen the window; the pill order and the saved slot are unchanged"; reason: the swap model has no pixel x to clamp; the slot is kept through a resize
+  - log: 2026-12-04T02:29:51Z @kj edited text "resizing the window does not change the saved slot; the pill keeps its place in the bar as the bar narrows and widens" -> "resizing the window keeps the saved x: the pill is clamped into the bar without overwriting the saved x, and returns to that x when the room returns"; test "Galata: save a slot, narrow and widen the window; the pill order and the saved slot are unchanged" -> "Galata: save x, narrow the window, assert the clamped x and the unchanged saved x; widen and assert the saved x returns"; reason: the free-x model clamps the saved x in bounds
+  - log: 2026-12-04T02:40:06Z @kj edited title "A window resize keeps the saved slot" -> "A window resize keeps the saved x"; reason: the saved value is an x, not a slot
+  - log: 2026-12-05T15:45:08Z @kj closed
+- [x] `ACC-CTRL-121-SHARED` **The bar stays shared with other items** - HIGH; the pill occupies only its own width; while the packed left items and the pill fit the left panel, status-bar items before and after it, including items other extensions register, stay visible, uncovered and clickable at rest and after a drop
+  - evidence: Galata pill_drag.spec.ts:578 ACC-CTRL-121-SHARED passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: Galata: with items that fit, assert no item box intersects the pill and a click on each neighbour still acts; the over-full case is ACC-CTRL-125-FALLBACK
+  - test-tags: FUNCTIONAL
+  - log: 2026-12-04T01:55:46Z @kj added
+  - log: 2026-12-04T02:05:52Z @kj edited text "the pill occupies only its own width; status-bar items before and after it, including items other extensions register, stay visible, uncovered and clickable at rest, during a drag and after a drop" -> "the pill occupies only its own slot; status-bar items before and after it, including items other extensions register, stay visible, uncovered and clickable at rest and after a drop"; reason: the dragged pill floats over items; the guarantee is at rest and after a drop
+  - log: 2026-12-04T02:39:59Z @kj edited text "the pill occupies only its own slot; status-bar items before and after it, including items other extensions register, stay visible, uncovered and clickable at rest and after a drop" -> "the pill occupies only its own width; status-bar items before and after it, including items other extensions register, stay visible, uncovered and clickable at rest and after a drop"; reason: the free-x model gives the pill a width, not a fixed slot
+  - log: 2026-12-04T05:04:26Z @kj edited text "the pill occupies only its own width; status-bar items before and after it, including items other extensions register, stay visible, uncovered and clickable at rest and after a drop" -> "the pill occupies only its own width; while the packed left items and the pill fit the left panel, status-bar items before and after it, including items other extensions register, stay visible, uncovered and clickable at rest and after a drop"; test "Galata: with items on both sides, assert the pill box does not intersect their boxes and a click on each neighbour still acts" -> "Galata: with items that fit, assert no item box intersects the pill and a click on each neighbour still acts; the over-full case is ACC-CTRL-125-FALLBACK"; reason: review STOP owner decision: the guarantee is scoped to the fitting bar; the over-full case is ACC-CTRL-125-FALLBACK
+  - log: 2026-12-05T15:45:09Z @kj closed
+- [x] `ACC-CTRL-122-SWAP` **Free drag, items swap sides** - HIGH; the pill moves freely with the pointer; when it has passed an item far enough to free its width, that item jumps into the freed space with a bouncy animation, and no item overlaps the pill at rest
+  - evidence: Galata pill_drag.spec.ts:350 ACC-CTRL-117/122-SNAP-SWAP passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - mechanism: 2026-12-04T02:29:50Z @kj the extension lays out the bottom bar itself: the pill follows the pointer at a free x, the items on its left pack from the start, the items on its right follow it, and an item changes sides once its width is freed; the saved x restores the layout
+  - mechanism: 2026-12-04T02:14:37Z @kj the extension owns the bottom-bar order: on each pointer crossing it reorders the pill and animates the pill and the crossed item to their new slots (FLIP), so the freed slot fills at once without overlap; the saved slot restores the order
+  - mechanism: 2026-12-04T02:05:51Z @kj the extension owns the bottom-bar order: on drop it inserts the pill at the target slot and the item it passed keeps its place in the sequence; the saved slot restores the order
+  - mechanism: 2026-12-04T02:01:30Z @kj the extension owns the bottom-bar layout: it positions its pill and the neighbouring status items itself, so either side can be pushed; the saved x restores with the pushed layout
+  - test: Galata: drag the pill continuously across the bar; its x follows the pointer, each crossed item jumps to the freed side with a bounce, and the overlap with every item is 0 at settled frames
+  - test-tags: FUNCTIONAL
+  - log: 2026-12-04T02:00:08Z @kj added
+  - log: 2026-12-04T02:05:51Z @kj renamed code "PUSH" -> "SWAP"
+  - log: 2026-12-04T02:05:51Z @kj edited title "A further drag pushes the neighbour" -> "A further drag swaps slots"; text "dragging the pill past a neighbour it has snapped to pushes that neighbour along the bar in the drag direction, keeping the 8 px gap" -> "dragging the pill past a neighbouring item swaps their slots: the pill takes that item's place and the item takes the pill's former place; no item is pushed along the bar"; test "Galata: snap to each neighbour, drag 60 px further; the neighbour moves by the overshoot and the gap stays 8 px; at the bar's end the pill and neighbour stop" -> "Galata: drag the pill past each neighbour; the two exchange slots and the saved slot changes; no other item moves"; reason: the owner clarified: a further drag swaps slots, it does not push the neighbour along
+  - log: 2026-12-04T02:10:00Z @kj edited text "dragging the pill past a neighbouring item swaps their slots: the pill takes that item's place and the item takes the pill's former place; no item is pushed along the bar" -> "dragging the pill past a neighbouring item pushes the items aside dynamically and swaps their slots: the pill takes that item's place and the item takes the pill's former place; every item stays in the bar"; test "Galata: drag the pill past each neighbour; the two exchange slots and the saved slot changes; no other item moves" -> "Galata: drag the pill past each neighbour; the two exchange slots with the items in between shifting one place, the move animates without a placeholder, and the saved slot changes"; reason: the owner clarified: items move aside dynamically, no placeholder
+  - log: 2026-12-04T02:14:30Z @kj edited text "dragging the pill past a neighbouring item pushes the items aside dynamically and swaps their slots: the pill takes that item's place and the item takes the pill's former place; every item stays in the bar" -> "dragging the pill past a neighbouring item swaps their slots: the item it passes moves into the freed slot at once, with a bouncy animation, and no item ever overlaps the pill; every item stays in the bar"; test "Galata: drag the pill past each neighbour; the two exchange slots with the items in between shifting one place, the move animates without a placeholder, and the saved slot changes" -> "Galata: drag the pill past each neighbour; the two exchange slots with an animated move, the crossed item fills the vacated slot, and at no settled frame do the pill and an item overlap"; reason: the owner clarified: the freed slot is filled at once, no overlap, bouncy
+  - log: 2026-12-04T02:29:49Z @kj edited text "dragging the pill past a neighbouring item swaps their slots: the item it passes moves into the freed slot at once, with a bouncy animation, and no item ever overlaps the pill; every item stays in the bar" -> "the pill moves freely with the pointer; when it has passed an item far enough to free its width, that item jumps into the freed space with a bouncy animation, and no item overlaps the pill at rest"; test "Galata: drag the pill past each neighbour; the two exchange slots with an animated move, the crossed item fills the vacated slot, and at no settled frame do the pill and an item overlap" -> "Galata: drag the pill continuously across the bar; its x follows the pointer, each crossed item jumps to the freed side with a bounce, and the overlap with every item is 0 at settled frames"; reason: the owner clarified: the pill moves freely at a chosen x; the items jump into the freed space when it is released
+  - log: 2026-12-04T02:40:06Z @kj edited title "A further drag swaps slots" -> "Free drag, items swap sides"; reason: the title still said slots; the design is a free drag with items swapping sides
+  - log: 2026-12-05T15:45:09Z @kj closed
+- [x] `ACC-CTRL-123-LAMP-GAP` **The lamp keeps a wider gap** - MEDIUM; the disc that leads the pill has a little more space on each side than the 3 px it has now, so it stands clear of the pill's left edge and the first divider
+  - evidence: Galata status_slot.spec.ts:138 ACC-CTRL-123-LAMP-GAP passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: Galata ui-tests/tests/status_slot.spec.ts: .jp-Audio-lamp computed margin-left and margin-right are each above 3px
+  - test-tags: FUNCTIONAL
+  - log: 2026-12-04T03:47:30Z @kj added
+  - log: 2026-12-05T15:45:09Z @kj closed
+- [x] `ACC-CTRL-124-HANDLE-FG` **The handle shows by its glyph alone** - MEDIUM; the drag handle carries no background, border or fill of its own; the grip glyph, in the pill's foreground colour, is the whole mark
+  - evidence: Galata pill_drag.spec.ts:216 ACC-CTRL-124-HANDLE-FG passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: Galata ui-tests/tests/pill_drag.spec.ts: with the handle shown its computed background-color is rgba(0, 0, 0, 0) and border-style none, and the svg keeps its colour
+  - test-tags: FUNCTIONAL
+  - log: 2026-12-04T03:47:38Z @kj added
+  - log: 2026-12-05T15:45:09Z @kj closed
+- [x] `ACC-CTRL-125-SNAP-FOLLOW` **A clamped pill moves with its neighbours** - MEDIUM; clamped to a neighbour, the pill moves with the neighbours: a neighbour that grows, shrinks, moves or appears carries the pill with it instead of the pill staying at its saved x
+  - evidence: Galata pill_drag.spec.ts:631 ACC-CTRL-125-SNAP-FOLLOW passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: Galata ui-tests/tests/pill_drag.spec.ts: snap the pill to a neighbour, then move or resize that neighbour and assert the pill follows it
+  - test-tags: FUNCTIONAL
+  - log: 2026-12-04T04:15:39Z @kj added
+  - log: 2026-12-04T04:24:21Z @kj edited title "A snapped pill moves with its neighbours" -> "A clamped pill moves with its neighbours"; text "a pill snapped to a neighbour keeps that relation when the neighbour moves, resizes or appears: the pill moves with it instead of staying at its saved x" -> "clamped to a neighbour, the pill moves with the neighbours: a neighbour that grows, shrinks, moves or appears carries the pill with it instead of the pill staying at its saved x"
+  - log: 2026-12-05T15:45:10Z @kj closed
+- [x] `ACC-CTRL-126-FREE-MOVE` **An unclamped pill moves only when pushed** - MEDIUM; unclamped, the pill holds its own x and does not move when a neighbour moves, resizes or appears, until a neighbour pushes it; the push and the return are ACC-CTRL-127
+  - evidence: Galata pill_drag.spec.ts:657 ACC-CTRL-126-FREE-MOVE passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - related: ACC-CTRL-125-SNAP-FOLLOW
+  - test: Galata ui-tests/tests/pill_drag.spec.ts: with the pill free, move or resize a neighbour and assert the pill's x is unchanged; the snapped case is ACC-CTRL-125
+  - test-tags: FUNCTIONAL
+  - log: 2026-12-04T04:16:04Z @kj added
+  - log: 2026-12-04T04:24:21Z @kj edited title "A free pill moves freely" -> "An unclamped pill moves only when pushed"; text "a pill snapped to nothing keeps its own x when a neighbour moves, resizes or appears; only a snapped pill follows its neighbour, so the two cases never both act" -> "unclamped, the pill holds its own x and does not move when a neighbour moves, resizes or appears, until a neighbour pushes it; the push and the return are ACC-CTRL-127"
+  - log: 2026-12-05T15:45:10Z @kj closed
+- [x] `ACC-CTRL-127-PUSH-BACK` **A growing neighbour pushes the pill and shrinking brings it back** - MEDIUM; when the left neighbours grow, the pill is pushed right from its own x just far enough to clear them; when they shrink again it returns to its own x, not staying where the growth pushed it
+  - evidence: Galata pill_drag.spec.ts:677 ACC-CTRL-127-PUSH-BACK passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - related: ACC-CTRL-126-FREE-MOVE
+  - test: Galata ui-tests/tests/pill_drag.spec.ts: grow a left neighbour's width and assert the pill moves right to clear it; shrink it back and assert the pill returns to its own x
+  - test-tags: FUNCTIONAL
+  - log: 2026-12-04T04:17:26Z @kj added
+  - log: 2026-12-05T15:45:10Z @kj closed
+- [x] `ACC-CTRL-128-FALLBACK` **An over-full bar falls back to the flow layout** - HIGH; when the packed left items and the pill exceed the left panel above 630 px, the layout stops positioning: the bar returns to the statusbar flow, the pill stays visible and clickable, and the custom layout and saved x return when the items fit
+  - evidence: Galata pill_drag.spec.ts:697 and :775 ACC-CTRL-128-FALLBACK passed; full Galata 48 passed 0 failed 2026-12-05 16:40 (logs/pill-gates-galata.log); Jest 119 green; gates verifier ACCEPT (tmp/workflows/pill-gates/verify.json)
+  - test: Galata: inject items until the panel is over capacity; assert the items are back in flow and the pill is visible and its gear opens the Audio Settings tab; remove the items and assert the absolute layout returns. Jest: the fitting predicate and the fallback/restore path
+  - test-tags: FUNCTIONAL, UNIT
+  - log: 2026-12-04T05:05:37Z @kj added
+  - log: 2026-12-05T15:45:10Z @kj closed
+- [ ] `ACC-CTRL-129-MAGNET` **Magnetic snap to a neighbour** - HIGH; during a drag, once the pill's edge comes within 24 px of a neighbouring status-bar item, the pill jumps to the 8 px gap from that item without touching it, and holds there until dragged more than 24 px away; a drop inside that distance keeps the snap
+  - overrides: ACC-CTRL-117-SNAP
+  - test: Galata: drag the pill to 20 px from the left neighbour without releasing, assert the 8 px gap during the drag and after the drop; drag it 30 px away and assert it follows the pointer
+  - test-tags: UNIT, FUNCTIONAL
+  - log: 2026-12-05T19:09:05Z @kj added
 
 ## Identity and rename `NAME`
 

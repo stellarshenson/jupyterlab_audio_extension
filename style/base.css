@@ -335,7 +335,7 @@
   flex: none;
   width: 6px;
   height: 6px;
-  margin: 0 3px;
+  margin: 0 7px;
   border-radius: 50%;
   background: #93a0aa;
 }
@@ -416,4 +416,36 @@
   50% {
     opacity: 0.4;
   }
+}
+
+/* The drag handle (ACC-CTRL-113): a grip tab on the pill's left edge, hidden until a long hover. */
+.jp-Audio-handle {
+  display: none;
+  position: absolute;
+  left: -9px;
+  top: 50%;
+  align-items: center;
+  justify-content: center;
+  width: 8px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px 0 0 4px;
+  background: transparent;
+  color: var(--jp-ui-font-color2);
+  transform: translateY(-50%);
+  cursor: grab;
+}
+
+.jp-Audio-handle:active {
+  cursor: grabbing;
+}
+
+.jp-Audio-status .jp-Audio-handle svg {
+  width: 6px;
+  height: 14px;
+}
+
+.jp-Audio-status.jp-mod-handle .jp-Audio-handle {
+  display: flex;
 }

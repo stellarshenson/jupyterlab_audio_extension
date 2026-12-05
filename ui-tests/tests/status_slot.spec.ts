@@ -102,13 +102,25 @@ test('ACC-CTRL-98-SPACING: 8 px or more of space between the pill and the status
 }) => {
   const pill = page.locator(PILL);
   await expect(pill).toBeVisible();
-  const gaps = await pill.evaluate(node => {
-    // The pill is the last left item by default; a plain status bar item stands in for one of
-    // higher rank from another extension.
+  // The pill is the last left item by default; a plain status bar item stands in for one of
+  // higher rank from another extension.
+  await pill.evaluate(node => {
     const right = document.createElement('div');
     right.className = 'jp-StatusBar-Item';
+    right.id = 'acc-ctrl-98-right';
     right.textContent = 'right';
     node.after(right);
+  });
+  // The layout controller places every visible item absolutely; measure once it has placed
+  // the stand-in, not in the same block that injects it.
+  await expect
+    .poll(() =>
+      page
+        .locator('#acc-ctrl-98-right')
+        .evaluate(node => getComputedStyle(node).position)
+    )
+    .toBe('absolute');
+  const gaps = await pill.evaluate(node => {
     const shown = Array.from(node.parentElement!.children).filter(
       item => item.getBoundingClientRect().width > 0
     );
@@ -121,6 +133,19 @@ test('ACC-CTRL-98-SPACING: 8 px or more of space between the pill and the status
   });
   expect(gaps[0]).toBeGreaterThanOrEqual(8);
   expect(gaps[1]).toBeGreaterThanOrEqual(8);
+});
+
+test('ACC-CTRL-123-LAMP-GAP: the lamp keeps more than 3 px of space on each side', async ({
+  page
+}) => {
+  const lamp = page.locator(`${PILL} .jp-Audio-lamp`);
+  await expect(lamp).toBeVisible();
+  const margins = await lamp.evaluate(node => {
+    const style = getComputedStyle(node);
+    return [parseFloat(style.marginLeft), parseFloat(style.marginRight)];
+  });
+  expect(margins[0]).toBeGreaterThan(3);
+  expect(margins[1]).toBeGreaterThan(3);
 });
 
 test('ACC-CTRL-99-GEAR: the gear opens one Audio Settings tab in the main area and a second click focuses it', async ({

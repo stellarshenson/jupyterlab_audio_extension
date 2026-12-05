@@ -2,6 +2,23 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [1.0.65] - 2026-12-05
+
+### Added
+
+- The status-bar pill can be dragged: a 600 ms hover shows a drag handle at its left edge that takes no layout space and runs no pill control; the pill moves along the left side of the status bar and the items it crosses move to the other side
+- The pill snaps to an 8 px gap beside a neighbouring item; a snapped pill moves with that neighbour, and an unsnapped pill keeps its position until a growing neighbour pushes it and returns when the neighbour shrinks
+- The dropped position is saved as the `pillX` user setting and restored after a reload, in a new tab and in a new server session; a window resize keeps the pill inside the bar without overwriting the saved position
+
+### Changed
+
+- The audio lamp keeps more than 3 px of space on each side, and the drag handle shows by its glyph alone with no background or border
+- When the status bar is too full for the pill and its neighbours, the bar returns to its normal layout with the pill first, and the saved layout comes back when the bar fits again; the pill hides with the status bar at a window width of 630 px or less
+
+### Fixed
+
+- At a window width of 630 px or less the status bar items no longer stay at their old positions while the pill is hidden (DEF-PILL-29-HIDDEN-FREEZE)
+
 ## [1.0.64] - 2026-12-02
 
 ### Added

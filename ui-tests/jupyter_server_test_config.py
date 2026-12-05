@@ -13,6 +13,16 @@ from jupyterlab.galata import configure_jupyter_server
 
 configure_jupyter_server(c)
 
+# The platform's message-of-the-day extension opens a Welcome tab after the lab starts,
+# which keeps the Launcher inactive and times out every test's startup wait. traitlets
+# ignores the line where the extension is not installed, as in CI.
+c.GalaxaHubMotd.open_on_start = False
+
+# configure_jupyter_server moves the workspaces and the server root, not the user
+# settings; a settings write to the test server would land in the developer's own
+# ~/.jupyter/lab/user-settings. A fresh folder also gives each server run a clean pillX.
+c.LabApp.user_settings_dir = mkdtemp(prefix="galata-user-settings-")
+
 # `or`, not a get() default: an exported-but-empty value must fall back too.
 c.ServerApp.port = int(os.environ.get("JUPYTER_TEST_PORT") or "8888")
 

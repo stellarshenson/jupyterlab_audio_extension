@@ -13,6 +13,8 @@ jest.mock('../speaker', () => ({
 }));
 jest.mock('../status', () => ({
   VoiceStatus: class {
+    readonly node = document.createElement('div');
+    readonly disposed = { connect: () => undefined };
     constructor(readonly model: AudioCapture) {}
   }
 }));

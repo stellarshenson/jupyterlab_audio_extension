@@ -336,3 +336,17 @@ Recording from the voicein virtual source with SoX rec while the browser capture
   - log: 2026-12-01T23:56:45Z @kj attempted: PATH rec gate - user rejected it as a wrapper; every reader of the audio source must fail when the microphone is off, with no plumbing workaround
   - log: 2026-12-02T01:21:50Z @kj implemented: client.conf pin and CLI source guardian; test_source_guardian.py 7 passed; awaiting live activation
   - log: 2026-12-02T11:40:37Z @kj closed: fixed: live repro passes with the source-level mechanism
+
+## Status-bar pill `PILL`
+
+the draggable audio pill and its layout of the statusbar left panel
+
+- log: 2026-12-05T17:02:16Z @kj category created
+
+- [x] `DEF-PILL-29-HIDDEN-FREEZE` **Bar stays frozen while the pill is hidden** - MAJOR; at 630 px or narrower the platform hides the pill, _layout returns early on the zero width, and every left-panel item keeps its absolute x and the panel its takeover styles instead of returning to the statusbar flow
+  - evidence: _layout calls _restoreAll before the zero-width return; Galata pill_drag.spec.ts:549 asserts no absolute child while hidden, passed targeted 27/27 and full suite 48 passed 0 failed (gates run 3, 18:31); Jest 119; review round 7 SHIP
+  - repro: lab at 1400 px, pill laid out; narrow to 600 px; left-panel children keep style.position absolute
+  - test-tags: UNIT, FUNCTIONAL
+  - root-cause: 2026-12-05T17:02:16Z @kj src/pill-layout.ts:402-404 returns on pillEl.offsetWidth === 0 without _restoreAll, so the takeover styles outlive the hide
+  - log: 2026-12-05T17:02:16Z @kj added
+  - log: 2026-12-05T17:50:45Z @kj closed

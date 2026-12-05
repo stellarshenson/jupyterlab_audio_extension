@@ -22,10 +22,15 @@ import { nullTranslator } from '@jupyterlab/translation';
 
 import { Toolbar } from '@jupyterlab/ui-components';
 
+import { Signal } from '@lumino/signaling';
+
 // eslint-disable-next-line jupyter/prefer-lazy-imports -- activate() creates the model at once; AudioCapture is needed for the status item
 import { CONNECT_TIMEOUT_MS, AudioCapture } from './audio-capture';
 
 import { createCards } from './cards';
+
+// eslint-disable-next-line jupyter/prefer-lazy-imports -- activate() constructs the controller at once
+import { PillDrag } from './pill-layout';
 
 // eslint-disable-next-line jupyter/prefer-lazy-imports -- activate() registers the status item at once
 import { AudioSettings } from './settings';
@@ -216,6 +221,8 @@ const plugin: JupyterFrontEndPlugin<void> = {
           )
         : null;
 
+    let pillDrag: PillDrag | null = null;
+
     if (statusBar) {
       const slot = slotFactory ? new Toolbar() : undefined;
       // Other extensions add cards to the settings tab through "AudioSettings".
@@ -254,17 +261,21 @@ const plugin: JupyterFrontEndPlugin<void> = {
       if (slotFactory) {
         setToolbar(status, slotFactory, slot);
       }
+      const activeStateChanged = new Signal<unknown, void>(statusBar);
       statusBar.registerStatusItem('jupyterlab_audio_extension:status', {
         item: status,
         align: 'left',
-        rank: 100
+        rank: 100,
+        activeStateChanged
       });
+      pillDrag = new PillDrag(status, activeStateChanged);
     }
 
     if (settingRegistry) {
       settingRegistry
         .load(PLUGIN_ID)
         .then(settings => {
+          pillDrag?.start(settings);
           // Auto-connect on startup only when the user has opted in (default off).
           if (settings.get('autoConnect').composite === true) {
             void model.enable();
@@ -275,7 +286,10 @@ const plugin: JupyterFrontEndPlugin<void> = {
             'Failed to load jupyterlab_audio_extension settings.',
             reason
           );
+          pillDrag?.start();
         });
+    } else {
+      pillDrag?.start();
     }
   }
 };

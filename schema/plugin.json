@@ -23,6 +23,11 @@
       },
       "type": "array",
       "default": []
+    },
+    "pillX": {
+      "type": "number",
+      "title": "Status pill position",
+      "description": "Horizontal position of the audio pill in the status bar, in pixels from the left edge. Written when the pill is dropped; absent until the first drop."
     }
   },
   "additionalProperties": false,
