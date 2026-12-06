@@ -993,11 +993,14 @@ Status bar controls that act on the player: play, pause and stop
   - test-tags: FUNCTIONAL, UNIT
   - log: 2026-12-04T05:05:37Z @kj added
   - log: 2026-12-05T15:45:10Z @kj closed
-- [ ] `ACC-CTRL-129-MAGNET` **Magnetic snap to a neighbour** - HIGH; during a drag, once the pill's edge comes within 24 px of a neighbouring status-bar item, the pill jumps to the 8 px gap from that item without touching it, and holds there until dragged more than 24 px away; a drop inside that distance keeps the snap
+- [x] `ACC-CTRL-129-MAGNET` **Magnetic snap to a neighbour** - HIGH; during a drag, once the pill's edge comes within 24 px of a neighbouring status-bar item, the pill jumps to the 8 px gap from that item without touching it, and holds there until dragged more than 24 px away; a drop inside that distance keeps the snap
+  - evidence: magnet Galata case passed; Jest 122, pytest 194, full Galata 49 passed 2 skipped 0 failed 0 flaky, gates run 6 2026-12-06; review round 9 SHIP 0 findings, run wf_1b2f635f-1f1
   - overrides: ACC-CTRL-117-SNAP
   - test: Galata: drag the pill to 20 px from the left neighbour without releasing, assert the 8 px gap during the drag and after the drop; drag it 30 px away and assert it follows the pointer
   - test-tags: UNIT, FUNCTIONAL
   - log: 2026-12-05T19:09:05Z @kj added
+  - log: 2026-12-05T19:18:11Z @kj in progress: workflow wf_3a164be5-b13 (tmp/workflows/pill-magnet/magnet.workflow.js) implements, verifies, runs the gates and review round 8
+  - log: 2026-12-06T11:34:52Z @kj closed
 
 ## Identity and rename `NAME`
 

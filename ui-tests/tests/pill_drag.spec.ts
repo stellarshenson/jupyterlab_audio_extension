@@ -2,7 +2,7 @@ import { expect, galata, test } from '@jupyterlab/galata';
 import type { Page } from '@playwright/test';
 
 /**
- * ACC-CTRL-113..128: the free-dragging status-bar pill. A 600 ms hover shows a handle
+ * ACC-CTRL-113..129: the free-dragging status-bar pill. A 600 ms hover shows a handle
  * at the pill's left edge; a drag moves the pill along the bar, the items on its right
  * follow it, and a crossed item bounces into the freed space. The drop saves the x as
  * the pillX user setting, and the layout moves no other item and covers none. A drop on
@@ -28,13 +28,20 @@ interface Box {
   height: number;
 }
 
-/** Waits until the layout controller has taken the pill out of the flow. */
+/**
+ * Asserts that the layout controller has taken the pill out of the flow. Galata's app
+ * start covers activate, which starts the controller before the lab attaches its shell;
+ * the controller's ResizeObserver then lays the pill out in the first rendering update
+ * after the attach, and a frame requested inside a frame runs after that update.
+ */
 async function waitForTakeover(page: Page): Promise<void> {
-  const pill = page.locator(PILL);
-  await expect(pill).toBeVisible();
-  await expect
-    .poll(() => pill.evaluate(node => getComputedStyle(node).position))
-    .toBe('absolute');
+  const position = await page.evaluate(async selector => {
+    await new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))
+    );
+    return getComputedStyle(document.querySelector(selector)!).position;
+  }, PILL);
+  expect(position).toBe('absolute');
 }
 
 /** Injects a plain status item beside the pill and waits for the controller to place it. */
@@ -452,6 +459,31 @@ test('ACC-CTRL-117/122-SNAP-SWAP: the pill snaps to the 8 px gap and the crossed
   }
 });
 
+test('ACC-CTRL-129-MAGNET: a dragged pill snaps to the 8 px gap from 24 px away and follows the pointer past it', async ({
+  page
+}) => {
+  await waitForTakeover(page);
+  await injectItem(page, 'vc-left-129', 'before', 120);
+  const edge = await itemRight(page, 'vc-left-129');
+  const start = await pillLeft(page);
+  expect(start - edge).toBeCloseTo(8, 0);
+
+  // Held 20 px edge to edge from the neighbour, the pill sits at the 8 px gap.
+  const point = await grab(page);
+  await slideTo(page, point, edge + 20 - start);
+  expect((await pillLeft(page)) - edge).toBeCloseTo(8, 0);
+
+  // The drop keeps the snap.
+  await page.mouse.up();
+  await page.waitForTimeout(50);
+  expect((await pillLeft(page)) - edge).toBeCloseTo(8, 0);
+
+  // Held 30 px edge to edge, the pill follows the pointer.
+  const again = await grab(page);
+  await slideTo(page, again, edge + 30 - start);
+  expect((await pillLeft(page)) - edge).toBeCloseTo(30, 0);
+});
+
 test('ACC-CTRL-118-REMEMBER: the dropped x is a user setting and reloads restore it', async ({
   page
 }) => {
@@ -474,7 +506,9 @@ test.describe('a new browser tab', () => {
   test.use({ mockSettings: false });
 
   test('ACC-CTRL-118-REMEMBER: a new browser tab restores the dropped x', async ({
-    page
+    page,
+    baseURL,
+    waitForApplication
   }) => {
     await waitForTakeover(page);
     await dragBy(page, 120);
@@ -483,8 +517,14 @@ test.describe('a new browser tab', () => {
       .poll(() => settingValue(page, 'pillX'))
       .toBe(Math.round(saved));
 
-    const tab = await page.context().newPage();
-    await tab.goto('/lab');
+    // Galata's goto waits for the app start. A workspace of its own: the first tab holds
+    // the default one, and the lab would redirect a second tab away from it.
+    const tab = galata.addHelpersToPage(
+      await page.context().newPage(),
+      baseURL!,
+      waitForApplication
+    );
+    await tab.goto('workspaces/acc-ctrl-118-tab?reset');
     await waitForTakeover(tab);
     expect(Math.abs((await pillLeft(tab)) - saved)).toBeLessThanOrEqual(1);
     await tab.close();
@@ -575,11 +615,11 @@ test('the pill hides below 630 px and a window resize shows it again', async ({
 
   // A fresh load at 600 px starts hidden; widening shows and places the pill.
   await page.setViewportSize({ width: 600, height: 900 });
-  // Galata's reload wrapper waits up to 15 s each for app start and for the Launcher tab, and one of those waits timed out once in the full suite; the pill attaches only after app start, so it is this case's readiness marker.
-  await page.page.reload();
-  // Wait for the registration before reading the hidden state.
-  await expect(page.locator(PILL)).toHaveCount(1, { timeout: 30000 });
-  await expect(page.locator(PILL)).toBeHidden();
+  // App start only: galata's Launcher wait timed out once in the full suite. The status
+  // bar registers and hides the pill inside activate, which the app start covers.
+  await page.reload({ waitForIsReady: false });
+  expect(await page.locator(PILL).count()).toBe(1);
+  expect(await page.locator(PILL).isHidden()).toBe(true);
   await page.setViewportSize({ width: 1400, height: 900 });
   await expect(page.locator(PILL)).toBeVisible();
   await waitForTakeover(page);

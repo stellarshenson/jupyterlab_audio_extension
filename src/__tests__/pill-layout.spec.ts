@@ -167,6 +167,17 @@ describe('layout arithmetic', () => {
     expect(place(widths, 10000, 800, PILL_WIDTH).x).toBe(645);
     expect(place(widths, 649, 800, PILL_WIDTH).x).toBe(645);
   });
+
+  it('snaps from the given distance to either bound and from 8 px by default', () => {
+    expect(place(widths, 168, 800, PILL_WIDTH, 16).x).toBe(152);
+    expect(place(widths, 169, 800, PILL_WIDTH, 16).x).toBe(169);
+    expect(place(widths, 629, 800, PILL_WIDTH, 16).x).toBe(645);
+    expect(place(widths, 628, 800, PILL_WIDTH, 16).x).toBe(628);
+    expect(place(widths, 160, 800, PILL_WIDTH).x).toBe(152);
+    expect(place(widths, 161, 800, PILL_WIDTH).x).toBe(161);
+    expect(place(widths, 152, 323, PILL_WIDTH, 16).x).toBe(152);
+    expect(place(widths, 160, 323, PILL_WIDTH, 16).x).toBe(168);
+  });
 });
 
 describe('held placement', () => {
@@ -346,6 +357,40 @@ describe('drag', () => {
     expect(handle.dataset.vcControl).toBeUndefined();
     expect(control.className).toBe('jp-Audio-control');
     expect(control.dataset.vcControl).toBe('mic');
+  });
+
+  it('snaps to the 8 px gap from 24 px away, keeps it on drop and follows the pointer past it', () => {
+    addItem(60);
+    addItem(80);
+    // A wide right neighbour puts the max bound before the crossing point.
+    const right = document.createElement('div');
+    setSize(right, 300);
+    panel.appendChild(right);
+    const settings = settingsFor();
+    start(settings as unknown as ISettingRegistry.ISettings);
+    expect(pill.node.style.left).toBe('152px');
+
+    // ACC-CTRL-129-MAGNET: 20 px edge to edge from the left neighbour (right edge 144)
+    // holds the 8 px gap, 30 px follows the pointer, and a drop at 20 px keeps the gap.
+    firePointer('pointerdown', grip(), 200);
+    firePointer('pointermove', window, 212);
+    expect(pill.node.style.left).toBe('152px');
+    firePointer('pointermove', window, 222);
+    expect(pill.node.style.left).toBe('174px');
+    firePointer('pointermove', window, 212);
+    firePointer('pointerup', window, 212);
+    expect(pill.node.style.left).toBe('152px');
+    expect(settings.set).toHaveBeenLastCalledWith('pillX', 152);
+
+    // The right neighbour 24 px from the panel end snaps to its 8 px gap (max bound 345);
+    // 25 px follows the pointer.
+    firePointer('pointerdown', grip(), 200);
+    firePointer('pointermove', window, 377);
+    expect(pill.node.style.left).toBe('345px');
+    expect(right.style.left).toBe('492px');
+    firePointer('pointermove', window, 376);
+    expect(pill.node.style.left).toBe('328px');
+    expect(right.style.left).toBe('475px');
   });
 });
 

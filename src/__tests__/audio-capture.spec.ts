@@ -2,6 +2,8 @@ import plugin from '../index';
 
 import { AudioCapture } from '../audio-capture';
 
+import { PillDrag } from '../pill-layout';
+
 // The plugin's commands without the speaker, the status widget and the modules Jest cannot
 // load, which the plugin imports only for their tokens.
 jest.mock('@jupyterlab/apputils', () => ({}));
@@ -544,5 +546,37 @@ describe('audio:enable and audio:disable', () => {
     expect(tabA.state()).toBe('idle');
     expect(stream.getTracks()[0].stopped).toBe(true);
     expect(socket.readyState).toBe(FakeWebSocket.CLOSED);
+  });
+});
+
+describe('activate', () => {
+  it('resolves only after the pill layout has started with the loaded settings', async () => {
+    const start = jest.spyOn(PillDrag.prototype, 'start');
+    try {
+      let load: (settings: unknown) => void = () => undefined;
+      const settings = { get: () => ({ composite: false }) };
+      let resolved = false;
+      const activated = Promise.resolve(
+        plugin.activate(
+          {
+            commands: { addCommand: () => undefined },
+            serviceManager: { serverSettings: SETTINGS }
+          } as any,
+          null,
+          { registerStatusItem: () => undefined } as any,
+          { load: () => new Promise(resolve => (load = resolve)) } as any,
+          null
+        )
+      ).then(() => (resolved = true));
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(resolved).toBe(false);
+      expect(start).not.toHaveBeenCalled();
+
+      load(settings);
+      await activated;
+      expect(start).toHaveBeenCalledWith(settings);
+    } finally {
+      start.mockRestore();
+    }
   });
 });

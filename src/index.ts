@@ -59,7 +59,7 @@ const plugin: JupyterFrontEndPlugin<void> = {
     ISettingRegistry,
     IToolbarWidgetRegistry
   ],
-  activate: (
+  activate: async (
     app: JupyterFrontEnd,
     palette: ICommandPalette | null,
     statusBar: IStatusBar | null,
@@ -272,22 +272,21 @@ const plugin: JupyterFrontEndPlugin<void> = {
     }
 
     if (settingRegistry) {
-      settingRegistry
-        .load(PLUGIN_ID)
-        .then(settings => {
-          pillDrag?.start(settings);
-          // Auto-connect on startup only when the user has opted in (default off).
-          if (settings.get('autoConnect').composite === true) {
-            void model.enable();
-          }
-        })
-        .catch(reason => {
-          console.error(
-            'Failed to load jupyterlab_audio_extension settings.',
-            reason
-          );
-          pillDrag?.start();
-        });
+      // Awaited: the lab reports itself started only after the pill layout has started.
+      try {
+        const settings = await settingRegistry.load(PLUGIN_ID);
+        pillDrag?.start(settings);
+        // Auto-connect on startup only when the user has opted in (default off).
+        if (settings.get('autoConnect').composite === true) {
+          void model.enable();
+        }
+      } catch (reason) {
+        console.error(
+          'Failed to load jupyterlab_audio_extension settings.',
+          reason
+        );
+        pillDrag?.start();
+      }
     } else {
       pillDrag?.start();
     }

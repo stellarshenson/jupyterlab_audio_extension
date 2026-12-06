@@ -8,6 +8,8 @@ import { Widget } from '@lumino/widgets';
 
 /** The 8 px gap the pill keeps to each neighbouring item and the snap distance. */
 export const SNAP_PX = 8;
+/** During a drag, the edge-to-edge distance from a neighbour at which the pill snaps to the gap. */
+export const MAGNET_PX = 24;
 /** The gap between packed items on one side of the pill. */
 export const ITEM_GAP = 4;
 /** How long the pointer rests on the pill before the handle shows. */
@@ -105,14 +107,15 @@ export function held(
 
 /**
  * The pill's x and the item slot it implies: clamp into the slot's range, re-fit the
- * slot once, snap to the 8 px gap at either end (the right end wins a tie), and keep
- * the pill inside the panel.
+ * slot once, snap to the nearer 8 px gap when within `snap` px of it (the right end wins
+ * an exact tie), and keep the pill inside the panel.
  */
 export function place(
   widths: number[],
   px: number,
   room: number,
-  pillWidth: number
+  pillWidth: number,
+  snap = SNAP_PX
 ): { x: number; slot: number } {
   let slot = slotFit(widths, px);
   let range = bounds(widths, slot, room, pillWidth);
@@ -123,17 +126,18 @@ export function place(
     range = bounds(widths, slot, room, pillWidth);
     x = Math.min(range.max, Math.max(0, x));
   }
-  if (range.min > 0 && Math.abs(x - range.min) <= SNAP_PX) {
-    x = range.min;
-  }
-  if (Math.abs(x - range.max) <= SNAP_PX) {
+  const toMin = range.min > 0 ? Math.abs(x - range.min) : Infinity;
+  const toMax = Math.abs(x - range.max);
+  if (toMax <= snap && toMax <= toMin) {
     x = range.max;
+  } else if (toMin <= snap) {
+    x = range.min;
   }
   return { x: Math.min(room - pillWidth, Math.max(0, x)), slot };
 }
 
 /**
- * The free-x track of the status bar's left panel (ACC-CTRL-113..128). The pill keeps
+ * The free-x track of the status bar's left panel (ACC-CTRL-113..129). The pill keeps
  * its DOM place in the panel; this class positions the pill and every visible sibling
  * inline: the items left of the pill pack from the start, the items right of it follow
  * at the 8 px gap, and the crossed item bounces into the freed space. A 600 ms hover
@@ -431,7 +435,14 @@ export class PillDrag {
     let x: number;
     let slot: number;
     if (animate || !sameItems || this._slot < 0) {
-      ({ x, slot } = place(widths, px, room, pillWidth));
+      // A drag snaps from MAGNET_PX edge to edge: the bound already sits SNAP_PX away.
+      ({ x, slot } = place(
+        widths,
+        px,
+        room,
+        pillWidth,
+        animate ? MAGNET_PX - SNAP_PX : SNAP_PX
+      ));
       const range = bounds(widths, slot, room, pillWidth);
       // During a drag (animate) a bound the pill sits at is remembered; otherwise only
       // when the desired x was inside the slot's range and the placement kept it within

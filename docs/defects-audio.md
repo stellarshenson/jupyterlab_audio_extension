@@ -350,3 +350,12 @@ the draggable audio pill and its layout of the statusbar left panel
   - root-cause: 2026-12-05T17:02:16Z @kj src/pill-layout.ts:402-404 returns on pillEl.offsetWidth === 0 without _restoreAll, so the takeover styles outlive the hide
   - log: 2026-12-05T17:02:16Z @kj added
   - log: 2026-12-05T17:50:45Z @kj closed
+- [x] `DEF-PILL-30-NEWTAB-RACE` **New-tab pill test races lab start** - MINOR; Galata ACC-CTRL-118 new-tab case (ui-tests/tests/pill_drag.spec.ts:501) failed 1 of 51 in gates run 5: no .jp-Audio-pill in the new tab within 5000 ms at :513 waitForTakeover(tab); same test passed in run 4; product code not involved
+  - evidence: activate awaits the settings load; tests assert the takeover after one rendering update; new-tab case passed 3 of 3 isolated and in the full Galata 49 passed 2 skipped 0 failed, run wf_1b2f635f-1f1; round 9 SHIP
+  - repro: full Galata while a second Galata run loads the CPU; pill_drag.spec.ts:501 fails at :513
+  - test-tags: FUNCTIONAL
+  - root-cause: 2026-12-05T20:55:07Z @kj confirmed: the raw tab's goto returns at the load event, before JupyterLab starts and before the auto-N workspace redirect; toBeVisible stops at the 5000 ms expect timeout; with the new tab's CPU throttled 6x the case fails as in gates run 5 and passes with a locator waitFor after goto
+  - log: 2026-12-05T20:42:39Z @kj added
+  - log: 2026-12-05T20:55:07Z @kj root-cause updated "2026-12-05T20:42:39Z @kj likely cause: the tab is a raw Playwright page; goto returns before JupyterLab activates its plugins, and waitForTakeover's toBeVisible stops at the 5000 ms expect timeout; the galata page fixture waits for app start, the raw tab does not" -> "confirmed: the raw tab's goto returns at the load event, before JupyterLab starts and before the auto-N workspace redirect; toBeVisible stops at the 5000 ms expect timeout; with the new tab's CPU throttled 6x the case fails as in gates run 5 and passes with a locator waitFor after goto"
+  - log: 2026-12-05T20:57:14Z @kj owner rejected the locator waitFor fix (wf_bdb7aa1d-eca stopped): a test must sync on a guaranteed readiness event, not on a bounded wait; the pill takeover runs after an un-awaited settings load (src/index.ts:274-278), so every waitForTakeover poll depends on timing
+  - log: 2026-12-06T11:34:52Z @kj closed

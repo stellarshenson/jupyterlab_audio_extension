@@ -2,6 +2,21 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [1.0.66] - 2026-12-06
+
+### Added
+
+- During a drag, the pill snaps to the 8 px gap on its own once its edge comes within 24 px of a neighbouring item, and follows the pointer again once dragged more than 24 px away (ACC-CTRL-129-MAGNET)
+
+### Changed
+
+- A placement snaps to the nearer of the two slot bounds within the snap distance, the right end winning an exact tie, so a pill dragged onto the left gap no longer lands at the right gap when the slot has little play
+- `activate` awaits the settings load and starts the pill takeover before returning, so JupyterLab reports itself started only after the takeover exists; lab startup now waits for this extension's settings request
+
+### Fixed
+
+- The new-tab Galata case no longer depends on JupyterLab starting within its 5 s check: every page opens through Galata's app-start readiness and the takeover is asserted once after one rendering update, with no poll (DEF-PILL-30-NEWTAB-RACE)
+
 ## [1.0.65] - 2026-12-05
 
 ### Added
