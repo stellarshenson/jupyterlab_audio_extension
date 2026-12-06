@@ -472,11 +472,42 @@ def test_speaker_drops_data_while_half_a_second_waits_unsent():
     handler.write_message = write_message
     for _ in range(4):
         handler._send(b"\0" * 48000)
-    assert len(futures) == 3  # 0, 48000 and 96000 bytes pending: sent; 144000: dropped
+    # 0 and 48000 bytes wait unsent: sent; the third would make 144000: dropped.
+    assert len(futures) == 2
 
     futures[0].set_result(None)
     handler._send(b"\0" * 48000)
-    assert len(futures) == 4
+    assert len(futures) == 3
+
+
+def test_speaker_never_admits_more_than_96000_bytes_of_unwritten_data():
+    import concurrent.futures
+
+    from jupyterlab_audio_extension.routes import SpeakerWebSocketHandler
+
+    handler = SpeakerWebSocketHandler.__new__(SpeakerWebSocketHandler)
+    handler._pending = 0
+    futures = []
+
+    def write_message(data, binary):
+        futures.append(concurrent.futures.Future())
+        return futures[-1]
+
+    handler.write_message = write_message
+
+    handler._send(b"\0" * 48000)  # 48000 bytes wait: sent
+    handler._send(b"\0" * 48000)  # 96000 bytes wait, the exact bound: sent
+    assert len(futures) == 2
+    assert handler._pending == 96000
+
+    handler._send(b"\0" * 48000)  # 144000 would pass the bound: dropped
+    assert len(futures) == 2
+    assert handler._pending == 96000  # the admitted pending never exceeds 96000
+
+    futures[0].set_result(None)  # 48000 bytes of the backlog are written
+    handler._send(b"\0" * 48000)
+    assert len(futures) == 3
+    assert handler._pending == 96000
 
 
 def test_a_slow_speaker_listener_does_not_drop_data_for_another():
@@ -505,7 +536,7 @@ def test_a_slow_speaker_listener_does_not_drop_data_for_another():
             SpeakerWebSocketHandler._broadcast(b"\0" * 48000)
     finally:
         SpeakerWebSocketHandler._listeners -= listeners
-    assert len(slow) == 3  # its own bound: 144000 bytes pending, the rest dropped
+    assert len(slow) == 2  # its own bound: 96000 bytes pending, the rest dropped
     assert len(fast) == 6
 
 

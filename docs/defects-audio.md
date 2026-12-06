@@ -221,6 +221,18 @@ Playback of the container's default sink in the browser tab
   - log: 2026-11-06T21:09:55Z @kj added
   - log: 2026-11-06T21:09:55Z @kj reported by the build stages of workflow tmp/workflows/autoplay; not fixed: outside the orders
   - log: 2026-11-06T21:42:48Z @kj closed: fixed: F3 of workflow tmp/workflows/fixes; reason: quotes the new comment and names the test that measures it
+- [x] `DEF-SPEAK-31-CRACKLE` **Lab playback crackles while the same WAV is clean offline** - MAJOR; `grimaldus-status-slow09.wav` crackles and interrupts in the lab player; the same WAV files downloaded and played on the local computer are clean. The speaker websocket silently drops data when the unsent backlog passes 96000 bytes, 0.5 s at 48 kHz stereo s16le; that path is the first suspect. `routes.py`, `speaker.py`
+  - evidence: exact 96000-byte admission pinned by test_speaker_never_admits_more_than_96000_bytes_of_unwritten_data; worklet prebuffer 250 ms with 500 ms cap; pytest 45 passed, jest 122 passed, Galata 50 passed 0 failed 0 flaky; review round 1 SHIP
+  - root-cause: 2026-12-06T12:18:24Z @kj three stacked caps after the FIFO: exact _send check admits up to one chunk past 96,000 B (first drop 98,208 B), the worklet ring overwrites oldest past 500 ms, and the 100 ms prebuffer turns a longer stall into silence; the WAV and the isolated pump are clean, and the stall trigger is open
+  - repro: play grimaldus-status-slow09.wav with jupyterlab_audio player play --now; the lab crackles, while the downloaded copy plays cleanly on the local computer
+  - test-tags: MANUAL
+  - log: 2026-12-06T11:53:25Z @kj added
+  - log: 2026-12-06T11:54:46Z @kj investigation started: workflow wf_d0981f03-327 (tmp/workflows/speaker-crackle/investigate.workflow.js); unit-level repro of the _send drop and the worklet ring cap, WAV format check, no live-lab action; findings and the smallest fix follow
+  - log: 2026-12-06T12:18:24Z @kj root-cause recorded; reason: measured diagnosis: three confirmed stacked caps and one open stall trigger
+  - log: 2026-12-06T12:18:24Z @kj diagnosis verified with corrections: WAV clean (48 kHz mono), isolated daemon delivered all 13,002,524 B bit-exact; three stacked caps confirmed by unit repro; fix proposal exact _send admission check + 250 ms prebuffer; verifier REJECT on diagnosis completeness only; artifacts tmp/workflows/speaker-crackle/
+  - log: 2026-12-06T12:22:44Z @kj owner decision: both fixes - exact _send admission check plus a 250 ms prebuffer, accepting about 250 ms steady latency; the fix waits for the stop-face campaign to release the tree
+  - log: 2026-12-06T13:16:43Z @kj fix workflow wf_5dc2aff3-366: exact _send admission bound plus 250 ms prebuffer; verifier ACCEPT; gates green; review round 1 SHIP, six MINOR findings settled or refuted, one documentation deferral applied to ACC-SPEAK-33
+  - log: 2026-12-06T13:16:43Z @kj closed: fixed: exact _send admission bound (a chunk that would pass 96000 bytes is dropped) plus a 250 ms worklet prebuffer; the 500 ms ring cap stayed by design; the stall trigger remains open and out of scope, documented on the bar
 
 ## Mic capture (frontend) `MIC`
 

@@ -17,8 +17,8 @@ const SpeakerRing = ${SpeakerRing};
 class VoiceSpeakerProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    // 100 ms prebuffer, 500 ms cap
-    this._ring = new SpeakerRing(${SPEAKER_SAMPLE_RATE / 10}, ${SPEAKER_SAMPLE_RATE / 2});
+    // 250 ms prebuffer, 500 ms cap
+    this._ring = new SpeakerRing(${SPEAKER_SAMPLE_RATE / 4}, ${SPEAKER_SAMPLE_RATE / 2});
     this.port.onmessage = ev => {
       const [left, right] = s16leStereoToFloat32(ev.data);
       this._ring.push(left, right);

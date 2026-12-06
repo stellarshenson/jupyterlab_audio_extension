@@ -2,6 +2,16 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [1.0.67] - 2026-12-06
+
+### Added
+
+- While a file plays, the stop face of the play/stop control and the pause glyph of the pause control are tinted the same slightly red in both themes, through a per-theme property beside the live green; the tint clears when playback stops or pauses (ACC-CTRL-130-STOP-RED)
+
+### Fixed
+
+- The speaker send path drops a chunk before it can take the unsent backlog past 96,000 bytes, and the worklet starts after a 250 ms prebuffer instead of 100 ms under the same 500 ms cap, so a delivery stall up to about 225 ms inserts no silence (DEF-SPEAK-31-CRACKLE)
+
 ## [1.0.66] - 2026-12-06
 
 ### Added

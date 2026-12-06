@@ -39,7 +39,8 @@ RECONNECT_CLOSE_CODE = 1001
 # Key of the set in web_app.settings that holds every open /stream and /speaker connection.
 CONNECTIONS_KEY = "audio_capture_connections"
 
-# 0.5 s of 48 kHz stereo s16le: while more than this waits unsent, new speaker data is dropped.
+# Exact unsent bound: 0.5 s of 48 kHz stereo s16le (96,000 bytes). A chunk that would take
+# the backlog past it is dropped, so the pending bytes never exceed this.
 MAX_PENDING_SPEAKER_BYTES = 96000
 
 
@@ -157,7 +158,7 @@ class SpeakerWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
             listener._send(data)
 
     def _send(self, data):
-        if self._pending > MAX_PENDING_SPEAKER_BYTES:
+        if self._pending + len(data) > MAX_PENDING_SPEAKER_BYTES:
             return
         try:
             future = self.write_message(data, binary=True)

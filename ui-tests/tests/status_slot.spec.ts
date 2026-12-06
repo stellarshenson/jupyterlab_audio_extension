@@ -419,6 +419,122 @@ test('ACC-CTRL-102-LIVECOLOR: the streaming microphone and the active lamp take 
   await toggle();
 });
 
+test.describe('ACC-CTRL-130-STOP-RED', () => {
+  // The player route must answer the widget's first status request: install it before the goto.
+  test.use({ autoGoto: false });
+
+  test('ACC-CTRL-130-STOP-RED: the stop face and the pause glyph take the stop red in both themes, and the tint clears on pause and stop', async ({
+    page,
+    baseURL
+  }) => {
+    // One player state behind the route; a click's own response applies it at once, so no
+    // assertion waits on the 2 s status poll.
+    let mode: 'playing' | 'paused' | 'idle' = 'playing';
+    await page.route(/\/jupyterlab-audio-extension\/player/, async route => {
+      const action = route.request().postDataJSON().action;
+      if (action === 'pause') {
+        mode = 'paused';
+      } else if (action === 'resume') {
+        mode = 'playing';
+      } else if (action === 'stop') {
+        mode = 'idle';
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          paused: mode === 'paused',
+          playing: mode === 'idle' ? [] : [{ id: 1 }],
+          sink: { state: 'ready' }
+        })
+      });
+    });
+
+    const pill = page.locator(PILL);
+    const play = pill.locator('[data-vc-control="play"]');
+    const pause = pill.locator('[data-vc-control="pause"]');
+    await page.goto(`${baseURL}/lab`);
+    // The widget sets data-vc-player from the mocked route's first status response.
+    await expect(pill).toHaveAttribute('data-vc-player', 'playing');
+
+    // The property as written, its computed colour, the two palette colours and both
+    // controls' glyph colours.
+    const colours = () =>
+      pill.evaluate(node => {
+        const probe = (property: string): string => {
+          const span = document.body.appendChild(
+            document.createElement('span')
+          );
+          span.style.color = `var(${property})`;
+          const colour = getComputedStyle(span).color;
+          span.remove();
+          return colour;
+        };
+        const face = node.querySelector(
+          '[data-vc-control="play"]'
+        ) as HTMLElement;
+        return {
+          stop: probe('--jp-Audio-stop-color'),
+          font1: probe('--jp-ui-font-color1'),
+          font2: probe('--jp-ui-font-color2'),
+          face: getComputedStyle(face).color,
+          faceName: face.dataset.vcFace,
+          pause: getComputedStyle(
+            node.querySelector('[data-vc-control="pause"]')!
+          ).color
+        };
+      });
+
+    await page.theme.setDarkTheme();
+    const dark = await colours();
+    expect(dark).toMatchObject({
+      stop: 'rgb(229, 149, 149)',
+      face: 'rgb(229, 149, 149)',
+      faceName: 'stop',
+      pause: 'rgb(229, 149, 149)'
+    });
+    expect(dark.face).not.toBe(dark.font1);
+    expect(dark.pause).not.toBe(dark.font1);
+
+    await page.theme.setLightTheme();
+    const light = await colours();
+    expect(light).toMatchObject({
+      stop: 'rgb(163, 58, 58)',
+      face: 'rgb(163, 58, 58)',
+      faceName: 'stop',
+      pause: 'rgb(163, 58, 58)'
+    });
+    expect(light.face).not.toBe(light.font1);
+    expect(light.pause).not.toBe(light.font1);
+
+    await pause.click();
+    await expect(pill).toHaveAttribute('data-vc-player', 'paused');
+    await expect(pause).toBeDisabled();
+    const paused = await colours();
+    expect(paused.faceName).toBe('play');
+    expect(paused.face).toBe(paused.font1);
+    expect(paused.pause).toBe(paused.font2);
+    expect(paused.face).not.toBe(paused.stop);
+    expect(paused.pause).not.toBe(paused.stop);
+
+    await play.click();
+    await expect(pill).toHaveAttribute('data-vc-player', 'playing');
+    await expect(pause).toBeEnabled();
+    const resumed = await colours();
+    expect(resumed.face).toBe(resumed.stop);
+    expect(resumed.pause).toBe(resumed.stop);
+
+    await play.click();
+    await expect(pill).toHaveAttribute('data-vc-player', 'idle');
+    const stopped = await colours();
+    expect(stopped.faceName).toBe('play');
+    expect(stopped.face).toBe(stopped.font2);
+    expect(stopped.pause).toBe(stopped.font2);
+    expect(stopped.face).not.toBe(stopped.stop);
+    expect(stopped.pause).not.toBe(stopped.stop);
+  });
+});
+
 test.describe('no extension fills the slot', () => {
   // The pill of a lab without dictation: no user "toolbar" setting, and the runner holds no
   // enabled extension that lists an item under "AudioStatus".

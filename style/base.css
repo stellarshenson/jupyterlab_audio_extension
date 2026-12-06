@@ -320,12 +320,14 @@
 */
 :root {
   --jp-Audio-live-color: #6dbd81;
+  --jp-Audio-stop-color: #e59595;
   --jp-Audio-value-ok: var(--jp-success-color2);
   --jp-Audio-value-bad: var(--md-red-200);
 }
 
 :root:has(> body[data-jp-theme-light='true']) {
   --jp-Audio-live-color: #347443;
+  --jp-Audio-stop-color: #a33a3a;
   --jp-Audio-value-ok: var(--jp-success-color0);
   --jp-Audio-value-bad: var(--jp-error-color0);
 }
@@ -383,6 +385,16 @@
 
 .jp-Audio-status.jp-mod-error .jp-Audio-mic {
   color: var(--jp-warn-color1);
+}
+
+/* While a file plays, the stop face and the pause glyph take the stop red
+   (ACC-CTRL-130-STOP-RED); a disabled control keeps the palette grey, so the off-cross
+   slash stays grey. */
+.jp-Audio-status[data-vc-player='playing']
+  .jp-Audio-control[data-vc-face='stop']:not(:disabled),
+.jp-Audio-status[data-vc-player='playing']
+  .jp-Audio-control[data-vc-control='pause']:not(:disabled) {
+  color: var(--jp-Audio-stop-color);
 }
 
 .jp-Audio-status.jp-mod-connecting .jp-Audio-mic .jp-Audio-icon {
