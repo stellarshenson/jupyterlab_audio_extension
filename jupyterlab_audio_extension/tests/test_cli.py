@@ -879,6 +879,7 @@ def test_player_each_action_posts_its_url_header_and_body(monkeypatch, argv, bod
     assert request.get_method() == "POST"
     assert request.full_url == "http://127.0.0.1:8888/jupyterlab-audio-extension/player"
     assert request.get_header("Authorization") == "token env-token"
+    assert request.get_header("Accept") is None
     assert json.loads(request.data) == body
 
 
@@ -1120,7 +1121,12 @@ class _PlayerRequestHandler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
         self.server.requests.append(
-            {"path": self.path, "body": body, "auth": self.headers.get("Authorization")}
+            {
+                "path": self.path,
+                "body": body,
+                "auth": self.headers.get("Authorization"),
+                "accept": self.headers.get("Accept"),
+            }
         )
         status, text, content_type = self.server.responder(self)
         self.server.replies.append(text)
@@ -1214,6 +1220,8 @@ _DEBUG = {
         "lock": "held",
         "holder": 421,
         "other_readers": [{"pid": 977, "cmd": "python -m jupyter lab"}],
+        "window_s": 4.0,
+        "bytes": 544000,
         "rate": 136000,
         "longest_gap_ms": 120,
     },
@@ -1239,7 +1247,7 @@ _DEBUG_LINES = [
     "event 1.25 s ago: play 1 queue",
     "event 1.20 s ago: start 1 pid 4242",
     "reader: lock held (pid 421); other readers: 977 (python -m jupyter lab); "
-    "rate 136000 B/s of 192000; longest gap 120 ms",
+    "window 4.0 s, 544000 B read; rate 136000 B/s of 192000; longest gap 120 ms",
     "tab 0: server dropped 0 B, backlog peak 8184 B; underruns 1, overflow skips 0, "
     "refills 2, interruptions 1, sample rate 48000",
     "verdict: reader: second reader on speaker.fifo: pid 977 (python -m jupyter lab)",
@@ -1251,10 +1259,11 @@ def test_player_debug_prints_the_report_after_the_unchanged_line(player_server, 
     def respond(handler):
         body = json.loads(handler.server.requests[-1]["body"])
         state = dict(_STATE, debug=_DEBUG) if body.get("debug") else _STATE
-        return 200, json.dumps(state, indent=2), "application/json"
+        return 200, json.dumps(state), "application/json"  # a route answers on one line
 
     player_server.responder = respond
     line = "playing 1 queue 1 paused no stopped no sink ready"
+    # play: the path for a server that answers at once
     for argv in (["player", "status", "--debug"], ["player", "play", "a.wav", "--debug"]):
         assert cli.main(argv) == 0
         assert json.loads(player_server.requests[-1]["body"])["debug"] is True
@@ -1276,6 +1285,95 @@ def test_player_debug_prints_the_report_after_the_unchanged_line(player_server, 
         line,
         "debug: the server sent no debug report; reload the Jupyter server to load this version",
     ]
+
+
+# One second each: the reader at full rate, then slow with drops, then idle with no tab.
+_SECONDS = [
+    {
+        "bytes": 192000,
+        "rate": 192000,
+        "longest_gap_ms": 21,
+        "listeners": [
+            {
+                "dropped_bytes": 0,
+                "backlog_peak": 8184,
+                "tab": {"underruns": 0, "skips": 0, "refills": 0},
+            }
+        ],
+    },
+    {
+        "bytes": 136000,
+        "rate": 136000,
+        "longest_gap_ms": 400,
+        "listeners": [{"dropped_bytes": 4092, "backlog_peak": 96000, "tab": None}],
+    },
+    {"bytes": 0, "rate": 0, "longest_gap_ms": 1000, "listeners": []},
+]
+
+_SECOND_LINES = [
+    "second 1: reader 192000 B, 192000 B/s of 192000, longest gap 21 ms; tab 0: server "
+    "dropped 0 B, backlog peak 8184 B, underruns 0, overflow skips 0, refills 0",
+    "second 2: reader 136000 B, 136000 B/s of 192000, longest gap 400 ms; tab 0: server "
+    "dropped 4092 B, backlog peak 96000 B, no counters from the tab",
+    "second 3: reader 0 B, 0 B/s of 192000, longest gap 1000 ms; tabs: none listening",
+]
+
+
+def test_player_play_debug_prints_each_second_then_the_whole_play_report(
+    player_server, capsys
+):
+    # ACC-PLAYER-135: the route streams the state, one JSON line per second, then the
+    # state with the report; the CLI prints each as it arrives.
+    final = dict(_STATE, debug={**_DEBUG, "seconds": _SECONDS})
+    stream = [_STATE, *_SECONDS, final]
+    player_server.responder = lambda handler: (
+        200,
+        "".join(json.dumps(answer) + "\n" for answer in stream),
+        "application/x-ndjson",
+    )
+    line = "playing 1 queue 1 paused no stopped no sink ready"
+
+    assert cli.main(["player", "play", "a.wav", "--debug"]) == 0
+    request = player_server.requests[-1]
+    assert request["accept"] == "application/x-ndjson"
+    body = {"action": "play", "path": "a.wav", "mode": "queue", "debug": True}
+    assert json.loads(request["body"]) == body
+    assert capsys.readouterr().out.splitlines() == [line, *_SECOND_LINES, *_DEBUG_LINES]
+
+    # A stream that ends before the report.
+    stream = [_STATE, _SECONDS[0]]
+    assert cli.main(["player", "play", "a.wav", "--debug"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        line,
+        _SECOND_LINES[0],
+        "debug: the server sent no debug report; reload the Jupyter server to load this version",
+    ]
+
+
+def test_player_play_debug_json_waits_without_a_read_timeout_and_prints_the_answer_verbatim(
+    monkeypatch, capsys
+):
+    # ACC-PLAYER-135 and ACC-PLAYER-136: --json prints the route's single answer, the
+    # object audio:player returns; a queued file can wait for minutes, so no read timeout.
+    _env_url_and_token(monkeypatch)
+    answer = json.dumps(dict(_STATE, debug={**_DEBUG, "seconds": _SECONDS}))
+    seen = []
+
+    def fake_open(request, timeout=10):
+        seen.append((request, timeout))
+        return answer
+
+    monkeypatch.setattr(cli, "_open", fake_open)
+
+    assert cli.main(["player", "play", "a.wav", "--debug", "--json"]) == 0
+    [(request, timeout)] = seen
+    assert timeout is None
+    assert request.get_header("Accept") is None
+    assert json.loads(request.data)["debug"] is True
+    assert capsys.readouterr().out == answer + "\n"
+
+    assert cli.main(["player", "play", "a.wav", "--json"]) == 0
+    assert seen[-1][1] == 10
 
 
 def _choices(parser):

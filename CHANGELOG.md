@@ -2,6 +2,25 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [1.0.68rc0] - 2026-12-07
+
+Release candidate: npm `1.0.68-rc.0` under the `next` tag, PyPI `1.0.68rc0` (installed only with `pip install --pre` or an exact pin).
+
+### Added
+
+- `jupyterlab_audio player play <file> --debug` prints one line per second while the file plays - reader bytes and rate against 192,000 B/s, the longest read gap, server drops, the backlog peak and tab counters - then the report for the whole play: file formats, the feed, queue events, per-hop counters and a verdict naming the first failing hop; Ctrl+C ends only the command (ACC-PLAYER-135-DEBUG)
+- `play --debug --json` and `audio:player` with `debug: true` answer once when the file ends with the whole-play report and the per-second samples; every player CLI option has an `audio:player` argument with the same effect (ACC-PLAYER-136-CLI-PARITY)
+- `player status --debug` reports the lock holder, other readers of `speaker.fifo`, the reader window length, bytes, rate and longest gap, and judges the reader rate only over at least 1 s since the last play or resume
+
+### Changed
+
+- The status-bar pill leads with the microphone; the status lamp is removed, and play and pause are disabled and crossed while nothing is playing, paused or queued (ACC-CTRL-131 to 134)
+
+### Fixed
+
+- One server process reads `speaker.fifo`: the reader takes an exclusive lock on `.speaker.lock` beside it before opening the FIFO, and another Jupyter server that loads the extension, such as a Galata test server, logs one line, never opens the FIFO and retries every 0.5 s; a second reader took about 29% of the audio, heard as gaps, clicks and sped-up speech (DEF-SPEAK-31-CRACKLE-1)
+- The authentication check of `make test` runs on a private sink and no longer reads the live speaker FIFO
+
 ## [1.0.67] - 2026-12-06
 
 ### Added

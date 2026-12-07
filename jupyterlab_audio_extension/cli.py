@@ -22,6 +22,7 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import shutil
@@ -1122,11 +1123,23 @@ def _player_request(base: str, token: str, body: dict) -> urllib.request.Request
     return request
 
 
-def _open(request) -> str:
+def _open(request, timeout=10) -> str:
     """Send the request with proxies bypassed, so a loopback token never reaches a proxy."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=10) as response:
+    with opener.open(request, timeout=timeout) as response:
         return response.read().decode("utf-8")
+
+
+def _answers(request):
+    """Each JSON line of a streamed answer as it arrives; None for a line that is not JSON.
+    No read timeout: a queued file can wait for minutes."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=None) as response:
+        for line in response:
+            try:
+                yield json.loads(line)
+            except ValueError:
+                yield None
 
 
 def _http_error_message(exc) -> str:
@@ -1158,8 +1171,14 @@ def _player_action(body: dict, json_output: bool) -> int:
     except _PlayerRefused as refusal:
         print(str(refusal), file=sys.stderr)
         return 1
+    request = _player_request(base, token, body)
+    # A debug play answers when its file ends; the text form streams a line per second.
+    follow = body["action"] == "play" and body.get("debug")
     try:
-        raw = _open(_player_request(base, token, body))
+        if follow and not json_output:
+            request.add_header("Accept", "application/x-ndjson")
+            return _print_debug_play(_answers(request))
+        raw = _open(request, None) if follow else _open(request)
     except urllib.error.HTTPError as exc:
         print(_http_error_message(exc), file=sys.stderr)
         return 1
@@ -1168,6 +1187,9 @@ def _player_action(body: dict, json_output: bool) -> int:
             f"cannot reach the Jupyter server at {base}: {getattr(exc, 'reason', exc)}",
             file=sys.stderr,
         )
+        return 1
+    except http.client.HTTPException:
+        print("the Jupyter server closed the connection before the file ended", file=sys.stderr)
         return 1
     try:
         state = json.loads(raw)
@@ -1192,21 +1214,74 @@ def _player_action(body: dict, json_output: bool) -> int:
     return 0
 
 
+def _print_debug_play(answers) -> int:
+    """Print a streamed debug play: the state line, one line per second while the file
+    plays, then the report for the whole play (ACC-PLAYER-135)."""
+    try:
+        for index, answer in enumerate(answers):
+            if not isinstance(answer, dict):
+                print("the player route returned no JSON object", file=sys.stderr)
+                return 1
+            if index == 0:
+                print(_summary(answer), flush=True)
+            # An older server answers at once, with the report in its first object.
+            if isinstance(answer.get("debug"), dict):
+                print("\n".join(_debug_lines(answer["debug"])), flush=True)
+                return 0
+            if index:
+                print(_second_line(index, answer), flush=True)
+        print(
+            "debug: the server sent no debug report; "
+            "reload the Jupyter server to load this version"
+        )
+        return 0
+    except BrokenPipeError:
+        # The reader of stdout left; point stdout at devnull so the exit flush cannot fail.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
+
+
+def _dash(value):
+    return "-" if value is None else value
+
+
+def _second_line(n: int, sample: dict) -> str:
+    """One per-second line of a debug play."""
+    line = (
+        f"second {n}: reader {sample['bytes']} B, {_dash(sample['rate'])} B/s of 192000, "
+        f"longest gap {sample['longest_gap_ms']} ms"
+    )
+    for index, listener in enumerate(sample["listeners"]):
+        line += (
+            f"; tab {index}: server dropped {listener['dropped_bytes']} B, "
+            f"backlog peak {listener['backlog_peak']} B"
+        )
+        tab = listener["tab"]
+        if tab is None:
+            line += ", no counters from the tab"
+        else:
+            line += (
+                f", underruns {tab['underruns']}, overflow skips {tab['skips']}, "
+                f"refills {tab['refills']}"
+            )
+    if not sample["listeners"]:
+        line += "; tabs: none listening"
+    return line
+
+
 def _debug_lines(debug: dict) -> list:
     """The debug report of the player route as text lines (ACC-PLAYER-135)."""
-
-    def dash(value):
-        return "-" if value is None else value
-
     lines = [f"file {f['id']} {f['path']}: {f['format']}" for f in debug["files"]]
     lines.append(f"feed: {debug['feed']}")
     lines += [f"event {e['ago_s']:.2f} s ago: {e['event']}" for e in debug["events"]]
     reader = debug["reader"]
     others = ", ".join(f"{o['pid']} ({o['cmd']})" for o in reader["other_readers"]) or "none"
+    # An older server sends no window: its fields print as dashes.
     lines.append(
-        f"reader: lock {reader['lock']} (pid {dash(reader['holder'])}); "
-        f"other readers: {others}; rate {dash(reader['rate'])} B/s of 192000; "
-        f"longest gap {dash(reader['longest_gap_ms'])} ms"
+        f"reader: lock {reader['lock']} (pid {_dash(reader['holder'])}); "
+        f"other readers: {others}; window {_dash(reader.get('window_s'))} s, "
+        f"{_dash(reader.get('bytes'))} B read; rate {_dash(reader['rate'])} B/s of 192000; "
+        f"longest gap {_dash(reader['longest_gap_ms'])} ms"
     )
     for index, listener in enumerate(debug["listeners"]):
         line = (
@@ -1215,7 +1290,7 @@ def _debug_lines(debug: dict) -> list:
         )
         tab = listener["tab"]
         if tab is None:
-            line += "; no tab counters since a play"
+            line += "; no tab counters since a play or resume"
         else:
             line += (
                 f"; underruns {tab['underruns']}, overflow skips {tab['skips']}, "
@@ -1231,9 +1306,13 @@ def _debug_lines(debug: dict) -> list:
 
 def cmd_player_play(args) -> int:
     body = {"action": "play", "path": args.path, "mode": "now" if args.now else "queue"}
-    if args.debug:
-        body["debug"] = True
-    return _player_action(body, args.json)
+    if not args.debug:
+        return _player_action(body, args.json)
+    body["debug"] = True
+    try:
+        return _player_action(body, args.json)
+    except KeyboardInterrupt:
+        return 130  # only the command ends; the file plays on
 
 
 def cmd_player_action(args) -> int:
@@ -1402,9 +1481,11 @@ def main(argv=None) -> int:
         "the files and the playback processes. Actions: play, pause, resume, stop, clear\n"
         "and status. Each action prints one line by default:\n"
         "  playing N queue M paused yes|no stopped yes|no sink ready|off|missing\n"
-        "--json prints the server's state object verbatim. --debug on play and status adds\n"
-        "the debug report: file formats, the feed, queue events, per-hop counters and a\n"
-        "verdict naming the first failing hop. The command finds the server\n"
+        "--json prints the server's state object verbatim. --debug on play prints one line\n"
+        "per second while the file plays (reader bytes and rate, the longest read gap,\n"
+        "server drops, the backlog peak and tab counters), then the report for the whole\n"
+        "play when it ends; on status it prints that report since the last play or resume,\n"
+        "judging the reader rate only over at least 1 s. The command finds the server\n"
         "from JUPYTER_SERVER_URL, else from the one running server whose root_dir is\n"
         "JUPYTER_SERVER_ROOT, and authenticates with JUPYTERHUB_API_TOKEN, JPY_API_TOKEN,\n"
         "JUPYTER_TOKEN or that server's record. Audibility needs a connected JupyterLab\n"
@@ -1424,8 +1505,10 @@ def main(argv=None) -> int:
     )
     player_sub = p_player.add_subparsers(dest="player_action", required=True)
     debug_help = (
-        "add the file formats, the feed, queue events, per-hop counters and a verdict naming "
-        "the first failing hop; run player status --debug after a play for that play's counters"
+        "on play, print one line per second while the file plays (reader bytes and rate, the "
+        "longest read gap, server drops, the backlog peak and tab counters), then the report "
+        "for the whole play when it ends; on status, print that report since the last play or "
+        "resume, judging the reader rate only over at least 1 s"
     )
 
     p_play = player_sub.add_parser(
@@ -1434,11 +1517,11 @@ def main(argv=None) -> int:
         description="Queue PATH on the player. A queue play starts the earliest queued file\n"
         "when nothing plays; after a player stop the earliest queued file starts and PATH\n"
         "joins behind it, so PATH need not be the file that plays. The 0.2 s start grace\n"
-        "delays the answer only when a file actually starts; a play that only joins the\n"
-        "queue returns at once. PATH is sent as typed and resolved by the server against\n"
-        "the Jupyter contents root; a missing file, a non-file or a path outside the root\n"
-        "is refused with the server's message. Audibility needs a connected JupyterLab\n"
-        "tab.",
+        "delays the answer only when a file actually starts; without --debug a play that\n"
+        "only joins the queue returns at once, and with --debug the command waits until\n"
+        "PATH ends. PATH is sent as typed and resolved by the server against the Jupyter\n"
+        "contents root; a missing file, a non-file or a path outside the root is refused\n"
+        "with the server's message. Audibility needs a connected JupyterLab tab.",
         epilog="examples:\n"
         "  jupyterlab_audio player play a.wav\n"
         "  jupyterlab_audio player play a.wav --now\n"

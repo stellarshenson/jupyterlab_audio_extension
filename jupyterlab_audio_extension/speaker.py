@@ -56,6 +56,15 @@ class SpeakerReader:
         self.holder = None
         # Reads since mark(): (first, last, bytes, longest gap); () once marked, None before.
         self._window = None
+        # Guards the window and the per-second fields: the reader thread updates them while
+        # the IOLoop marks and samples.
+        self._stats = threading.Lock()
+        # Bytes read since start(), the clock of the latest read and of the latest sample()
+        # (None before the first), and the longest stretch without a read since that sample.
+        self._total = 0
+        self._last = float("-inf")
+        self._since = None
+        self._stretch = 0.0
         # Called on the reader thread with each chunk; None while no tab listens.
         self.listener = None
 
@@ -83,21 +92,38 @@ class SpeakerReader:
 
     def mark(self):
         """Start a new debug window of the read rate and the longest read gap."""
-        self._window = ()
+        with self._stats:
+            self._window = ()
+
+    def sample(self):
+        """(bytes read since start, longest stretch without a read since the previous
+        sample, clock) for the per-second lines of a debug play."""
+        now = self._clock()
+        with self._stats:
+            stretch = (
+                0.0
+                if self._since is None
+                else max(self._stretch, now - max(self._since, self._last))
+            )
+            self._since, self._stretch = now, 0.0
+            return self._total, stretch, now
 
     def debug(self):
         """The reader hop of the player debug report."""
         held = self.locked.is_set()
-        rate = gap = None
+        rate = gap = window_s = total = None
         window = self._window
         if window:
             first, last, total, longest = window
+            window_s = round(last - first, 2)
             rate = round(total / (last - first)) if last > first else None
             gap = round(longest * 1000)
         return {
             "lock": "held" if held else "waiting" if self.holder is None else "refused",
             "holder": os.getpid() if held else self.holder,
             "other_readers": other_readers(self._path),
+            "window_s": window_s,
+            "bytes": total,
             "rate": rate,
             "longest_gap_ms": gap,
         }
@@ -181,15 +207,18 @@ class SpeakerReader:
                 continue
             if not data:
                 return
-            window = self._window
-            if window is not None:
-                # One tuple swapped whole: mark() runs on the IOLoop between reads.
-                now = self._clock()
+            now = self._clock()
+            with self._stats:
+                window = self._window
                 if window:
                     first, last, total, gap = window
                     self._window = (first, now, total + len(data), max(gap, now - last))
-                else:
+                elif window is not None:
                     self._window = (now, now, 0, 0.0)  # these bytes were written before
+                if self._since is not None:
+                    self._stretch = max(self._stretch, now - max(self._since, self._last))
+                self._last = now
+                self._total += len(data)
             data = rest + data
             end = len(data) - len(data) % FRAME_BYTES
             rest = data[end:]

@@ -115,7 +115,7 @@ const plugin: JupyterFrontEndPlugin<void> = {
             debug: {
               type: 'boolean',
               description:
-                'For play and status: add the debug report - file formats, the feed, queue events, per-hop counters and a verdict naming the first failing hop'
+                'For play: answer once when the file ends with the report for the whole play and its per-second samples; for status: add the report since the last play or resume - file formats, the feed, queue events, per-hop counters and a verdict naming the first failing hop'
             }
           },
           required: ['action']

@@ -10,7 +10,7 @@ Container has no sound device. The server player plays to the default sink voice
 - `jupyterlab_audio player play <file>` queues the file; when nothing is playing or paused, the earliest queued file starts, then the queue advances as each file ends
   - Example: A plays; `player play B` queues B, which starts when A ends; `player play C --now` mixes C with A
 - `jupyterlab_audio player play <file> --now` starts the file at once beside every playing file, and PulseAudio mixes them
-- `jupyterlab_audio player status` prints the playing and queue counts, the paused and stopped flags and the sink state; `--json` prints the state verbatim; `--debug` (also on play) adds the file format, the feed, queue events, per-hop counters and a verdict naming the failing hop
+- `jupyterlab_audio player status` prints the playing and queue counts, the paused and stopped flags and the sink state; `--json` prints the state verbatim; `--debug` (also on play) adds the file format, the feed, queue events, per-hop counters and a verdict naming the failing hop; `play --debug` waits until the file ends, printing one line per second, then the report
 - `jupyterlab_audio player pause` freezes every playing file; `resume` continues them and starts the queue when idle; `stop` ends playing and paused files and keeps the queue for the next play or resume; `clear` drops only the queue
 - Path: relative to the Jupyter root, or absolute inside it; the server refuses a path outside the root, a missing file and a non-file with its message
 - `paplay <file>` or any program playing to the sink sits outside the player: it is not queued, absent from status, cannot be paused or resumed, and `player stop` and `clear` do not end it
@@ -27,4 +27,4 @@ Container has no sound device. The server player plays to the default sink voice
 
 ## Rules
 
-- No sound: `jupyterlab_audio status` prints one read-only report - the distribution, the software with apt and conda examples for what is missing, the FIFOs, the daemon, the source guardian, the capture-aware `voicein` source and default source, the `voiceout` sink, `client.conf` and `AUDIODRIVER`; there is no rec gate row; `jupyterlab_audio validate` prints fixes and `player status` shows the sink state; crackling or gaps: `player status --debug` after the play names the failing hop; ask the user before `jupyterlab_audio stop`
+- No sound: `jupyterlab_audio status` prints one read-only report - the distribution, the software with apt and conda examples for what is missing, the FIFOs, the daemon, the source guardian, the capture-aware `voicein` source and default source, the `voiceout` sink, `client.conf` and `AUDIODRIVER`; there is no rec gate row; `jupyterlab_audio validate` prints fixes and `player status` shows the sink state; silence, crackling or gaps: `player status --debug` after the play names the failing hop; ask the user before `jupyterlab_audio stop`

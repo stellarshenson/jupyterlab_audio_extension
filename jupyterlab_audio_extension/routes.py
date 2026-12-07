@@ -7,6 +7,7 @@ virtual player. No new externally exposed port is opened - the endpoints inherit
 token auth.
 """
 
+import asyncio
 import functools
 import json
 import os
@@ -19,6 +20,7 @@ from jupyter_server.base.handlers import APIHandler, JupyterHandler
 from jupyter_server.base.websocket import WebSocketMixin
 from jupyter_server.utils import url_path_join
 from tornado.ioloop import IOLoop
+from tornado.iostream import StreamClosedError
 from tornado.routing import PathMatches, RuleRouter
 from tornado.websocket import WebSocketClosedError, WebSocketHandler
 
@@ -49,6 +51,13 @@ MAX_PENDING_SPEAKER_BYTES = 96000
 READER_RATE_FLOOR = 0.99
 PIPE_STALL_MS = 341
 TAB_SAMPLE_RATE = 48000
+# A shorter reader window holds too few reads to judge the rate.
+READER_MIN_WINDOW_S = 1.0
+
+
+async def _tick():
+    """The interval of the per-second debug samples; tests replace it with a ticker."""
+    await asyncio.sleep(1)
 
 
 class AudioCaptureWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
@@ -139,12 +148,16 @@ class SpeakerWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
     # Connected listeners; touched only on the IOLoop.
     _listeners: "set[SpeakerWebSocketHandler]" = set()
 
-    # Debug counters since the last play (ACC-PLAYER-135): bytes dropped, the backlog peak,
-    # and the tab's latest ring report with its value at that play.
+    # Debug counters since the last play or resume (ACC-PLAYER-135): bytes dropped, the
+    # backlog peak, and the tab's latest ring report with its value at that play.
     _dropped = 0
     _peak = 0
     _tab = None
     _tab_base = None
+    # The same counters since the previous per-second sample of a debug play.
+    _tick_dropped = 0
+    _tick_peak = 0
+    _tick_tab = None
 
     def initialize(self, reader):
         self._reader = reader
@@ -174,6 +187,7 @@ class SpeakerWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
     def _send(self, data):
         if self._pending + len(data) > MAX_PENDING_SPEAKER_BYTES:
             self._dropped += len(data)
+            self._tick_dropped += len(data)
             return
         try:
             future = self.write_message(data, binary=True)
@@ -181,6 +195,7 @@ class SpeakerWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
             return
         self._pending += len(data)
         self._peak = max(self._peak, self._pending)
+        self._tick_peak = max(self._tick_peak, self._pending)
         future.add_done_callback(functools.partial(self._sent, len(data)))
 
     def _sent(self, size, future):
@@ -202,7 +217,7 @@ class SpeakerWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
             self._tab = report
 
     def _mark(self):
-        """Restart this listener's debug counters at a play."""
+        """Restart this listener's debug counters at a play or resume."""
         self._dropped = self._peak = 0
         self._tab_base = self._tab
 
@@ -223,6 +238,19 @@ class SpeakerWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
             }
         return {"dropped_bytes": self._dropped, "backlog_peak": self._peak, "tab": tab}
 
+    def _sample(self):
+        """This listener's counters since the previous per-second sample; restarts them."""
+        tab = None
+        if self._tab is not None and self._tick_tab is not None:
+            tab = {
+                key: self._tab[key] - self._tick_tab.get(key, 0)
+                for key in ("underruns", "skips", "refills")
+            }
+        sample = {"dropped_bytes": self._tick_dropped, "backlog_peak": self._tick_peak, "tab": tab}
+        # The unsent backlog carries into the next second.
+        self._tick_dropped, self._tick_peak, self._tick_tab = 0, self._pending, self._tab
+        return sample
+
     def on_close(self):
         SpeakerWebSocketHandler._listeners.discard(self)
         self.settings[CONNECTIONS_KEY].discard(self)
@@ -231,18 +259,67 @@ class SpeakerWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
         self.log.info("audio-capture: speaker listener disconnected")
 
 
+class _Seconds:
+    """One sample per second for every debug play that follows its file (ACC-PLAYER-135):
+    the reader's bytes, rate and longest gap, each listener's counters, and the player
+    state's playing and queued ids. Ticks only while a debug play follows."""
+
+    def __init__(self, reader, player):
+        self._reader = reader
+        self._player = player
+        self._followers = []
+        self._task = None
+
+    def follow(self):
+        """A queue that receives (sample, playing ids, queued ids) once per second."""
+        samples = asyncio.Queue()
+        self._followers.append(samples)
+        if self._task is None:
+            self._task = asyncio.ensure_future(self._run())
+        return samples
+
+    def unfollow(self, samples):
+        self._followers.remove(samples)
+        if not self._followers:
+            self._task.cancel()
+            self._task = None
+
+    async def _run(self):
+        read, _gap, then = self._reader.sample()
+        for listener in SpeakerWebSocketHandler._listeners:
+            listener._sample()
+        while True:
+            await _tick()
+            total, gap, now = self._reader.sample()
+            state = self._player.status()
+            sample = {
+                "bytes": total - read,
+                "rate": round((total - read) / (now - then)) if now > then else None,
+                "longest_gap_ms": round(gap * 1000),
+                "listeners": [l._sample() for l in SpeakerWebSocketHandler._listeners],
+            }
+            read, then = total, now
+            playing = [record["id"] for record in state["playing"]]
+            queued = [record["id"] for record in state["queue"]]
+            for follower in self._followers:
+                follower.put_nowait((sample, playing, queued))
+
+
 class PlayerHandler(APIHandler):
     """Drives the virtual player: one authenticated POST with a JSON body.
 
     The body is ``{action, mode?, path?, debug?}`` and the answer is the JSON player state;
-    ``debug: true`` adds the debug report. A refused request answers 400 with a message
-    naming the problem.
+    ``debug: true`` adds the debug report. A debug play answers when its file ends, with
+    the report for the whole play and its per-second samples; a client that accepts
+    application/x-ndjson gets the state, one line per second and the report as JSON lines.
+    A refused request answers 400 with a message naming the problem.
     """
 
-    def initialize(self, player=None, speaker=None, capture=None):
+    def initialize(self, player=None, speaker=None, capture=None, seconds=None):
         self._player = player
         self._speaker = speaker
         self._capture = capture
+        self._seconds = seconds
 
     @tornado.web.authenticated
     async def post(self, *args, **kwargs):
@@ -250,12 +327,14 @@ class PlayerHandler(APIHandler):
         if not isinstance(body, dict):
             raise tornado.web.HTTPError(400, "The player request must be a JSON object")
         action = body.get("action")
+        follow = action == "play" and body.get("debug") is True
         try:
-            if action == "play":
+            if action in ("play", "resume"):
                 _mark(self._speaker)
+            if action == "play":
                 # play() waits START_GRACE_S on paplay; off the loop, the sockets keep moving.
-                state = await IOLoop.current().run_in_executor(
-                    None, self._player.play, body.get("path"), body.get("mode", "queue")
+                file_id, state = await IOLoop.current().run_in_executor(
+                    None, self._player.play_with_id, body.get("path"), body.get("mode", "queue")
                 )
             elif action in ("pause", "resume", "stop", "clear", "status"):
                 state = getattr(self._player, action)()
@@ -266,13 +345,58 @@ class PlayerHandler(APIHandler):
         state["sink"] = _sink_state(self._speaker.path)
         # Where captured audio is delivered, for the settings panel (ACC-CTRL-100).
         state["capture"] = self._capture.path
+        if follow:
+            await self._follow(file_id, state)
+            return
         if body.get("debug") is True:
             state["debug"] = _debug(self._player, self._speaker, state["sink"])
         self.write(state)
 
+    async def _follow(self, file_id, state):
+        """Answer a debug play once its file ended, failed, was stopped or left the queue;
+        nothing here stops or pauses the file, so a client that leaves ends only this."""
+        stream = "application/x-ndjson" in self.request.headers.get("Accept", "")
+        # Read now: the report at the end no longer lists an ended file.
+        files = [f for f in self._player.debug()["files"] if f["id"] == file_id]
+        samples = self._seconds.follow()
+        was_playing = file_id in [record["id"] for record in state["playing"]]
+        seconds = []
+        try:
+            if stream:
+                self.set_header("Content-Type", "application/x-ndjson")
+                await self._line(state)
+            while True:
+                sample, playing, queued = await samples.get()
+                # A second the file spent queued has no line; the one that saw it end has.
+                if file_id in playing or was_playing:
+                    seconds.append(sample)
+                    if stream:
+                        await self._line(sample)
+                if file_id not in playing and file_id not in queued:
+                    break
+                was_playing = file_id in playing
+            state = self._player.status()
+            state["sink"] = _sink_state(self._speaker.path)
+            state["capture"] = self._capture.path
+            state["debug"] = _debug(self._player, self._speaker, state["sink"])
+            state["debug"]["files"] = files
+            state["debug"]["seconds"] = seconds
+            if stream:
+                await self._line(state)
+            else:
+                self.write(state)
+        except StreamClosedError:
+            pass  # the client left; the file plays on
+        finally:
+            self._seconds.unfollow(samples)
+
+    async def _line(self, value):
+        self.write(json.dumps(value) + "\n")
+        await self.flush()
+
 
 def _mark(reader):
-    """Restart the debug window of the reader and of every listener at a play."""
+    """Restart the debug window of the reader and of every listener at a play or resume."""
     reader.mark()
     for listener in SpeakerWebSocketHandler._listeners:
         listener._mark()
@@ -289,7 +413,8 @@ def _debug(player, reader, sink):
 
 
 def _verdict(sink, report):
-    """The first failing hop in path order, or 'no failing hop'."""
+    """The first failing hop in path order, or 'no failing hop'; an unjudged reader window
+    is noted first."""
     if sink["state"] != "ready":
         return f"sink: the speaker FIFO is {sink['state']}"
     reader = report["reader"]
@@ -302,16 +427,33 @@ def _verdict(sink, report):
     if reader["other_readers"]:
         other = reader["other_readers"][0]
         return f"reader: second reader on speaker.fifo: pid {other['pid']} ({other['cmd']})"
-    rate = reader["rate"]
-    if rate is not None and rate < READER_RATE_FLOOR * BYTES_PER_SECOND:
-        verdict = (
-            f"reader: {rate} B/s of {BYTES_PER_SECOND} B/s, "
-            f"longest gap {reader['longest_gap_ms']} ms"
+    window = reader["window_s"]
+    if window is None:
+        note = (
+            "no reader window to judge: no play or resume yet, or no reads since; "
+            "after the reader: "
         )
-        if reader["longest_gap_ms"] > PIPE_STALL_MS:
-            verdict += "; the pipe sink dropped audio"
-        return verdict
-    listeners = report["listeners"]
+    elif window < READER_MIN_WINDOW_S:
+        note = (
+            f"reader window {window} s is too short to judge "
+            f"(under {READER_MIN_WINDOW_S:g} s); after the reader: "
+        )
+    else:
+        note = ""
+        rate = reader["rate"]
+        if rate is not None and rate < READER_RATE_FLOOR * BYTES_PER_SECOND:
+            verdict = (
+                f"reader: {rate} B/s of {BYTES_PER_SECOND} B/s, "
+                f"longest gap {reader['longest_gap_ms']} ms"
+            )
+            if reader["longest_gap_ms"] > PIPE_STALL_MS:
+                verdict += "; the pipe sink dropped audio"
+            return verdict
+    return note + _listener_verdict(report["listeners"])
+
+
+def _listener_verdict(listeners):
+    """The first failing hop after the reader: the server, then each tab."""
     if not listeners:
         return "tab: no tab listens on /speaker"
     for index, listener in enumerate(listeners):
@@ -320,7 +462,7 @@ def _verdict(sink, report):
                 f"server: dropped {listener['dropped_bytes']} B for tab {index}, "
                 f"backlog peak {listener['backlog_peak']} B of {MAX_PENDING_SPEAKER_BYTES}"
             )
-    # A tab with no report since a play has no ring counters to judge.
+    # A tab with no report since a play or resume has no ring counters to judge.
     tabs = [(index, listener["tab"]) for index, listener in enumerate(listeners) if listener["tab"]]
     for index, tab in tabs:
         if tab["sampleRate"] != TAB_SAMPLE_RATE:
@@ -391,13 +533,14 @@ def setup_route_handlers(web_app, sink, reader, player):
     player_route = url_path_join(
         base_url, "jupyterlab-audio-extension", "player"
     )
+    seconds = _Seconds(reader, player)
     handlers = [
         (stream_route, AudioCaptureWebSocketHandler, {"sink": sink}),
         (speaker_route, SpeakerWebSocketHandler, {"reader": reader}),
         (
             player_route,
             PlayerHandler,
-            {"player": player, "speaker": reader, "capture": sink},
+            {"player": player, "speaker": reader, "capture": sink, "seconds": seconds},
         ),
     ]
     web_app.add_handlers(host_pattern, handlers)

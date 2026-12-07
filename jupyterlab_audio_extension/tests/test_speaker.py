@@ -206,9 +206,39 @@ def test_the_reader_reports_its_byte_rate_and_longest_gap_since_the_mark(tmp_pat
             "holder": os.getpid(),
             "other_readers": [],
             # the first read opens the window; three reads in 0.75 s after it
+            "window_s": 0.75,
+            "bytes": 3 * CHUNK,
             "rate": round(3 * CHUNK / 0.75),
             "longest_gap_ms": 550,
         }
+    finally:
+        reader.close()
+        os.close(wfd)
+
+
+def test_the_reader_samples_each_seconds_bytes_and_longest_stretch_without_a_read(tmp_path):
+    # ACC-PLAYER-135: the per-second lines of a debug play; no mark(), so they do not
+    # depend on the status window.
+    path = str(tmp_path / SPEAKER_FIFO_NAME)
+    wfd = _pipe_sink(path)
+    chunks = queue.Queue()
+    reader = SpeakerReader(
+        path, Log(), clock=iter([0.0, 0.25, 0.5, 1.0, 2.0, 2.75, 3.0]).__next__
+    )
+    reader.listener = chunks.put
+    try:
+        reader.start()
+        assert reader.sample() == (0, 0.0, 0.0)
+        for _ in range(2):
+            os.write(wfd, b"\x01" * CHUNK)
+            chunks.get()  # the reader counted this write
+        # stretches of 0.25 s between reads, then the open 0.5 s after the last read
+        assert reader.sample() == (2 * CHUNK, 0.5, 1.0)
+        assert reader.sample() == (2 * CHUNK, 1.0, 2.0)  # no read in that second
+        os.write(wfd, b"\x01" * CHUNK)
+        chunks.get()
+        # the stretch runs from the previous sample at 2.0, not from the read at 0.5
+        assert reader.sample() == (3 * CHUNK, 0.75, 3.0)
     finally:
         reader.close()
         os.close(wfd)

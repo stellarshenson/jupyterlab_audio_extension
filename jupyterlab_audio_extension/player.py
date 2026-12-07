@@ -59,6 +59,10 @@ class Player:
 
     def play(self, path, mode="queue"):
         """Queue a file, or start it at once with mode 'now'; returns the state."""
+        return self.play_with_id(path, mode)[1]
+
+    def play_with_id(self, path, mode="queue"):
+        """play() that also names the new file: returns (id, state)."""
         if mode not in ("queue", "now"):
             raise ValueError(f"Unknown play mode {mode!r}: use 'queue' or 'now'")
         resolved = self._resolve(path)
@@ -91,7 +95,7 @@ class Player:
                     if record is not started and record.state == "queued":
                         self._records.remove(record)
                 raise ValueError(rejection)
-        return self.status()
+        return record.id, self.status()
 
     def pause(self):
         with self._lock:

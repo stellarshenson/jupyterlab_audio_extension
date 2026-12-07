@@ -3,7 +3,7 @@ import copy
 import json
 import math
 import os
-import re
+import signal
 import stat
 import struct
 import subprocess
@@ -17,6 +17,10 @@ import pytest
 import tornado.httpclient
 from jupyter_server.utils import url_path_join
 from tornado.routing import PathMatches
+
+from jupyterlab_audio_extension.tests.test_player import Clock, Spawns
+
+REPOSITORY = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
@@ -597,18 +601,65 @@ def test_a_listener_counts_drops_and_the_backlog_peak_and_keeps_the_tabs_report(
     }
 
 
+def test_a_listener_samples_each_seconds_drops_backlog_peak_and_tab_counters():
+    # ACC-PLAYER-135: the per-second lines of a debug play, apart from the counters a play
+    # or resume restarts.
+    import concurrent.futures
+
+    from jupyterlab_audio_extension.routes import SpeakerWebSocketHandler
+
+    handler = SpeakerWebSocketHandler.__new__(SpeakerWebSocketHandler)
+    handler._pending = 0
+    handler.write_message = lambda data, binary: concurrent.futures.Future()
+
+    def report(underruns, skips, refills):
+        handler.on_message(
+            json.dumps(
+                {
+                    "underruns": underruns,
+                    "skips": skips,
+                    "refills": refills,
+                    "playing": True,
+                    "sampleRate": 48000,
+                }
+            )
+        )
+
+    report(1, 0, 1)
+    # no report held at a previous sample: no tab counters yet
+    assert handler._sample() == {"dropped_bytes": 0, "backlog_peak": 0, "tab": None}
+    for _ in range(3):
+        handler._send(b"\0" * 48000)
+    report(3, 1, 4)
+    assert handler._sample() == {
+        "dropped_bytes": 48000,
+        "backlog_peak": 96000,
+        "tab": {"underruns": 2, "skips": 1, "refills": 3},
+    }
+    # the unsent backlog carries into the next second
+    assert handler._sample() == {
+        "dropped_bytes": 0,
+        "backlog_peak": 96000,
+        "tab": {"underruns": 0, "skips": 0, "refills": 0},
+    }
+    assert handler._debug()["dropped_bytes"] == 48000  # a sample leaves the mark counters
+    handler._mark()
+    assert handler._sample()["backlog_peak"] == 96000  # a mark leaves the sample counters
+
+
 # -- player route ----------------------------------------------------------------------
 
 PLAYER = ("jupyterlab-audio-extension", "player")
 EMPTY_PLAYER = {"paused": False, "stopped": False, "playing": [], "queue": []}
 
 
-async def _player(jp_fetch, body, headers=None):
+async def _player(jp_fetch, body, headers=None, **kwargs):
     return await jp_fetch(
         *PLAYER,
         method="POST",
         body=json.dumps(body),
         headers={"Content-Type": "application/json", **(headers or {})},
+        **kwargs,
     )
 
 
@@ -669,6 +720,8 @@ async def test_the_player_route_adds_the_debug_report_only_when_asked(jp_fetch):
         "lock": "held",
         "holder": os.getpid(),
         "other_readers": [],
+        "window_s": None,
+        "bytes": None,
         "rate": None,
         "longest_gap_ms": None,
     }
@@ -719,14 +772,181 @@ async def test_player_debug_names_a_second_reader_of_the_speaker_fifo(jp_fetch, 
         os.close(wfd)
 
 
-async def test_a_play_restarts_the_debug_window_and_reports_the_format_the_feed_and_the_events(
-    jp_fetch, jp_serverapp, pulse_server
+async def test_a_resume_restarts_the_debug_window_and_a_short_window_is_too_short_to_judge(
+    jp_fetch, jp_serverapp, speaker_path, monkeypatch
 ):
+    # ACC-PLAYER-135: the reader rate is judged only over a window of at least 1 s since the
+    # last play or resume. Nothing is written to the FIFO, so the reader makes no read.
+    from jupyterlab_audio_extension.routes import SpeakerWebSocketHandler
+
+    wfd = _pipe_sink(speaker_path)
+    listener = SpeakerWebSocketHandler.__new__(SpeakerWebSocketHandler)
+    listener._pending = 0
+    listener._dropped = 4092
+    monkeypatch.setattr(SpeakerWebSocketHandler, "_listeners", {listener})
+    reader = jp_serverapp.web_app.settings["audio_capture_speaker"]
+    window = ("window_s", "bytes", "rate", "longest_gap_ms")
+    try:
+        reader._window = (10.0, 15.0, 960000, 0.03)
+        debug = await _debug_report(jp_fetch)
+        assert [debug["reader"][key] for key in window] == [5.0, 960000, 192000, 30]
+        assert debug["verdict"] == "server: dropped 4092 B for tab 0, backlog peak 0 B of 96000"
+
+        await _player(jp_fetch, {"action": "resume"})
+        debug = await _debug_report(jp_fetch)
+        assert [debug["reader"][key] for key in window] == [None, None, None, None]
+        assert debug["listeners"][0]["dropped_bytes"] == 0
+        assert debug["verdict"] == (
+            "no reader window to judge: no play or resume yet, or no reads since; "
+            "after the reader: no failing hop"
+        )
+
+        reader._window = (0.0, 0.2, 27200, 0.02)
+        debug = await _debug_report(jp_fetch)
+        assert debug["reader"]["rate"] == 136000
+        assert debug["verdict"] == (
+            "reader window 0.2 s is too short to judge (under 1 s); "
+            "after the reader: no failing hop"
+        )
+    finally:
+        os.close(wfd)
+
+
+@pytest.fixture
+def ticker(jp_serverapp, monkeypatch):
+    """Drive the per-second debug samples without real time. tick() advances the reader's
+    clock 1 s and releases one sample; `await ticker.calls.get()` returns once the sampler
+    has handed out the previous sample and waits for the next tick. Every paplay is a fake
+    process, and no tab listens unless a test adds one."""
+    from types import SimpleNamespace
+
+    from jupyterlab_audio_extension import routes
+
+    settings = jp_serverapp.web_app.settings
+    calls, ticks = asyncio.Queue(), asyncio.Queue()
+    clock, spawn = Clock(), Spawns()
+
+    async def wait_for_tick():
+        calls.put_nowait(None)
+        await ticks.get()
+
+    def tick():
+        clock.advance(1.0)
+        ticks.put_nowait(None)
+
+    monkeypatch.setattr(routes, "_tick", wait_for_tick)
+    monkeypatch.setattr(routes.SpeakerWebSocketHandler, "_listeners", set())
+    monkeypatch.setattr(settings["audio_capture_player"], "_spawn", spawn)
+    monkeypatch.setattr(settings["audio_capture_speaker"], "_clock", clock)
+    return SimpleNamespace(calls=calls, tick=tick, spawn=spawn)
+
+
+def _join(player, file_id):
+    """Return once the monitor thread of a file recorded its end."""
+    next(record for record in player._records if record.id == file_id).thread.join()
+
+
+# A second with no read: the reader clock advanced 1 s and no tab listens.
+_IDLE_SECOND = {"bytes": 0, "rate": 0, "longest_gap_ms": 1000, "listeners": []}
+
+
+async def test_a_debug_play_streams_one_line_per_second_while_its_file_plays_then_the_report(
+    jp_fetch, jp_serverapp, ticker, monkeypatch
+):
+    # ACC-PLAYER-135: a client that accepts JSON lines gets the play state, one line per
+    # second while the file plays (none while it waits in the queue), then the report.
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    (root / "a.wav").write_bytes(b"RIFF")
+    _tone_wav(root / "b.wav", seconds=0.5)
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
+    # The reader's (bytes read, longest gap, clock) at the baseline and at each of four ticks.
+    samples = iter(
+        [
+            (0, 0.0, 0.0),
+            (192000, 0.02, 1.0),
+            (384000, 0.021, 2.0),
+            (520000, 0.4, 3.0),
+            (520000, 1.0, 4.0),
+        ]
+    )
+    monkeypatch.setattr(
+        jp_serverapp.web_app.settings["audio_capture_speaker"], "sample", lambda: next(samples)
+    )
+    await _player(jp_fetch, {"action": "play", "path": "a.wav"})
+    lines, buffer = asyncio.Queue(), bytearray()
+
+    def receive(chunk):
+        buffer.extend(chunk)
+        while b"\n" in buffer:
+            end = buffer.index(b"\n")
+            lines.put_nowait(json.loads(buffer[:end]))
+            del buffer[: end + 1]
+
+    task = asyncio.ensure_future(
+        _player(
+            jp_fetch,
+            {"action": "play", "path": "b.wav", "debug": True},
+            headers={"Accept": "application/x-ndjson"},
+            streaming_callback=receive,
+        )
+    )
+    state = await lines.get()
+    assert [entry["id"] for entry in state["queue"]] == [2]
+    assert "debug" not in state
+    await ticker.calls.get()
+    ticker.tick()  # b waits in the queue this second: no line
+    await ticker.calls.get()
+    ticker.spawn.processes[0].finish(0)
+    _join(player, 1)  # a ended and b started
+    ticker.tick()
+    seconds = [await lines.get()]
+    await ticker.calls.get()
+    ticker.tick()
+    seconds.append(await lines.get())
+    await ticker.calls.get()
+    ticker.spawn.processes[1].finish(0)
+    _join(player, 2)
+    ticker.tick()  # the sample that sees b's end
+    await task
+    seconds.append(await lines.get())
+    final = await lines.get()
+
+    assert lines.empty() and not buffer
+    assert [
+        (second["bytes"], second["rate"], second["longest_gap_ms"], second["listeners"])
+        for second in seconds
+    ] == [(192000, 192000, 21, []), (136000, 136000, 400, []), (0, 0, 1000, [])]
+    assert final["playing"] == [] and final["queue"] == []
+    debug = final["debug"]
+    assert debug["seconds"] == seconds
+    assert debug["files"] == [
+        {
+            "id": 2,
+            "path": os.path.realpath(root / "b.wav"),
+            "format": "wav 48000 Hz 1 ch 16 bit 0.500 s",
+        }
+    ]
+    events = [entry["event"] for entry in debug["events"]]
+    for event in ("play 2 queue", "end 1 exit 0", "start 2 pid 2147483647", "end 2 exit 0"):
+        assert event in events
+    assert {"window_s", "bytes"} <= set(debug["reader"])
+    assert debug["verdict"] == "sink: the speaker FIFO is missing"
+
+
+async def test_a_debug_play_answers_once_when_its_file_ends_and_plain_calls_answer_at_once(
+    jp_fetch, jp_serverapp, ticker
+):
+    # ACC-PLAYER-135 and ACC-PLAYER-136: the audio:player body with debug true gets one
+    # answer when its file ends, the object play --debug --json prints; plain calls during
+    # the follow answer at once with the keys they always had.
     from jupyterlab_audio_extension.routes import SpeakerWebSocketHandler
 
     root = Path(jp_serverapp.contents_manager.root_dir)
     _tone_wav(root / "debug-tone.wav")
+    (root / "b.wav").write_bytes(b"RIFF")
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
     listener = SpeakerWebSocketHandler.__new__(SpeakerWebSocketHandler)
+    listener._pending = 0
     listener._dropped = 4092
     listener._tab = {
         "underruns": 2,
@@ -736,14 +956,12 @@ async def test_a_play_restarts_the_debug_window_and_reports_the_format_the_feed_
         "sampleRate": 48000,
     }
     SpeakerWebSocketHandler._listeners.add(listener)
+    plain = ["paused", "stopped", "playing", "queue", "sink", "capture"]
     try:
-        body = {"action": "play", "path": "debug-tone.wav", "mode": "now", "debug": True}
-        debug = json.loads((await _player(jp_fetch, body)).body)["debug"]
-
-        assert debug["files"][0]["format"] == "wav 48000 Hz 1 ch 16 bit 5.000 s"
-        events = [entry["event"] for entry in debug["events"]]
-        assert "play 1 now" in events
-        assert any(re.fullmatch(r"start 1 pid \d+", event) for event in events)
+        task = asyncio.ensure_future(
+            _player(jp_fetch, {"action": "play", "path": "debug-tone.wav", "debug": True})
+        )
+        await ticker.calls.get()
         # the play restarted this listener's counters
         assert listener._debug() == {
             "dropped_bytes": 0,
@@ -756,10 +974,144 @@ async def test_a_play_restarts_the_debug_window_and_reports_the_format_the_feed_
                 "sampleRate": 48000,
             },
         }
-        assert listener._debug() in debug["listeners"]
+        # no tick was given, so the follow cannot have answered
+        status = json.loads((await _player(jp_fetch, {"action": "status"})).body)
+        assert list(status) == plain and not task.done()
+        body = {"action": "play", "path": "b.wav", "mode": "now"}
+        now = json.loads((await _player(jp_fetch, body)).body)
+        assert list(now) == plain and not task.done()
+        assert [entry["id"] for entry in now["playing"]] == [1, 2]
+        ticker.tick()
+        await ticker.calls.get()
+        ticker.spawn.processes[0].finish(0)
+        _join(player, 1)
+        ticker.tick()
+        answer = json.loads((await task).body)
+
+        assert list(answer) == [*plain, "debug"]
+        assert [entry["id"] for entry in answer["playing"]] == [2]
+        debug = answer["debug"]
+        assert debug["files"] == [
+            {
+                "id": 1,
+                "path": os.path.realpath(root / "debug-tone.wav"),
+                "format": "wav 48000 Hz 1 ch 16 bit 5.000 s",
+            }
+        ]
+        assert debug["feed"].startswith(
+            "paplay --client-name=audio-player --latency-msec=200 FILE"
+        )
+        assert [entry["event"] for entry in debug["events"]] == [
+            "play 1 queue",
+            "start 1 pid 2147483647",
+            "play 2 now",
+            "start 2 pid 2147483647",
+            "end 1 exit 0",
+        ]
+        quiet = {
+            "dropped_bytes": 0,
+            "backlog_peak": 0,
+            "tab": {"underruns": 0, "skips": 0, "refills": 0},
+        }
+        assert debug["seconds"] == [{**_IDLE_SECOND, "listeners": [quiet]}] * 2
+        assert debug["reader"]["window_s"] is None and debug["reader"]["bytes"] is None
+        assert debug["verdict"] == "sink: the speaker FIFO is missing"
     finally:
         SpeakerWebSocketHandler._listeners.discard(listener)
         await _player(jp_fetch, {"action": "stop"})
+
+
+async def test_a_queued_debug_play_cleared_before_it_starts_has_no_seconds(
+    jp_fetch, jp_serverapp, ticker
+):
+    # ACC-PLAYER-135: a file that leaves the queue without playing answers with no seconds.
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    for name in ("a.wav", "b.wav"):
+        (root / name).write_bytes(b"RIFF")
+    await _player(jp_fetch, {"action": "play", "path": "a.wav"})
+    try:
+        task = asyncio.ensure_future(
+            _player(jp_fetch, {"action": "play", "path": "b.wav", "debug": True})
+        )
+        await ticker.calls.get()
+        await _player(jp_fetch, {"action": "clear"})
+        ticker.tick()
+        answer = json.loads((await task).body)
+
+        assert answer["queue"] == []
+        debug = answer["debug"]
+        assert debug["seconds"] == []
+        [entry] = debug["files"]
+        assert (entry["id"], entry["path"]) == (2, os.path.realpath(root / "b.wav"))
+        assert entry["format"].startswith("wav (")
+        assert debug["events"][-1]["event"] == "clear"
+        assert len(ticker.spawn.processes) == 1  # b never started
+    finally:
+        await _player(jp_fetch, {"action": "stop"})
+
+
+@pytest.mark.parametrize("interrupt", ["interrupt", "closed pipe"])
+async def test_interrupting_a_debug_play_leaves_the_file_playing(
+    jp_fetch, jp_serverapp, jp_http_port, jp_base_url, ticker, interrupt
+):
+    # ACC-PLAYER-135: Ctrl+C (SIGINT) or a closed stdout pipe ends only the CLI; the file
+    # is never stopped or paused. The child runs the CLI of this tree against this server.
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    (root / "a.wav").write_bytes(b"RIFF")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("JUPYTERHUB_API_TOKEN", "JPY_API_TOKEN", "JUPYTER_TOKEN")
+    }
+    env["JUPYTER_SERVER_URL"] = f"http://127.0.0.1:{jp_http_port}{jp_base_url}"
+    env["JUPYTER_TOKEN"] = jp_serverapp.identity_provider.token
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "jupyterlab_audio_extension.cli",
+            "player",
+            "play",
+            "a.wav",
+            "--now",
+            "--debug",
+        ],
+        cwd=REPOSITORY,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    loop = asyncio.get_running_loop()
+    try:
+        # blocking reads run off the loop so this server keeps serving the child
+        line = await loop.run_in_executor(None, child.stdout.readline)
+        assert line == b"playing 1 queue 0 paused no stopped no sink missing\n"
+        if interrupt == "interrupt":
+            await ticker.calls.get()
+            ticker.tick()
+            line = await loop.run_in_executor(None, child.stdout.readline)
+            assert line == (
+                b"second 1: reader 0 B, 0 B/s of 192000, longest gap 1000 ms; "
+                b"tabs: none listening\n"
+            )
+            child.send_signal(signal.SIGINT)
+            assert await loop.run_in_executor(None, child.wait) == 130
+        else:
+            child.stdout.close()
+            await ticker.calls.get()
+            ticker.tick()  # the child's next line meets the closed pipe
+            assert await loop.run_in_executor(None, child.wait) == 1
+        assert await loop.run_in_executor(None, child.stderr.read) == b""  # no traceback
+
+        state = json.loads((await _player(jp_fetch, {"action": "status"})).body)
+        assert [entry["id"] for entry in state["playing"]] == [1]
+        assert ticker.spawn.processes[0].signals == []  # no SIGSTOP, SIGTERM or SIGKILL
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        await _player(jp_fetch, {"action": "stop"})
+        ticker.tick()  # the follow sees the file end and returns
 
 
 _CLEAN = {
@@ -767,6 +1119,8 @@ _CLEAN = {
         "lock": "held",
         "holder": 1,
         "other_readers": [],
+        "window_s": 5.0,
+        "bytes": 960000,
         "rate": 192000,
         "longest_gap_ms": 30,
     },
@@ -858,6 +1212,40 @@ def _set(path, value):
         ),
         ("ready", [_set(("listeners", 0, "tab"), None)], "no failing hop"),
         ("ready", [], "no failing hop"),
+        (
+            "ready",
+            [_set(("reader", "window_s"), 0.2), _set(("reader", "rate"), 136000)],
+            "reader window 0.2 s is too short to judge (under 1 s); "
+            "after the reader: no failing hop",
+        ),
+        (
+            "ready",
+            [
+                _set(("reader", "window_s"), None),
+                _set(("reader", "bytes"), None),
+                _set(("reader", "rate"), None),
+            ],
+            "no reader window to judge: no play or resume yet, or no reads since; "
+            "after the reader: no failing hop",
+        ),
+        (
+            "ready",
+            [_set(("reader", "window_s"), 0.2), _set(("listeners", 0, "dropped_bytes"), 4092)],
+            "reader window 0.2 s is too short to judge (under 1 s); "
+            "after the reader: server: dropped 4092 B for tab 0, backlog peak 8184 B of 96000",
+        ),
+        (
+            "ready",
+            # judged at exactly 1 s
+            [
+                _set(("reader", "window_s"), 1.0),
+                _set(("reader", "rate"), 136000),
+                _set(("reader", "longest_gap_ms"), 120),
+            ],
+            "reader: 136000 B/s of 192000 B/s, longest gap 120 ms",
+        ),
+        # no note before the reader checks
+        ("missing", [_set(("reader", "window_s"), 0.2)], "sink: the speaker FIFO is missing"),
     ],
 )
 def test_the_debug_verdict_names_the_first_failing_hop(sink, changes, verdict):
