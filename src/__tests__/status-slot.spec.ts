@@ -21,7 +21,12 @@ const SETTINGS = {
   token: 'secret-token'
 } as any;
 
-const IDLE = { paused: false, playing: [], sink: { state: 'ready' } };
+const IDLE = {
+  paused: false,
+  playing: [],
+  queue: [],
+  sink: { state: 'ready' }
+};
 
 /** Lets the status request and the slot's mutation observer settle. */
 const settle = (): Promise<void> =>
@@ -68,16 +73,12 @@ function order(): string[] {
   return Array.from(widget.node.children).map(el =>
     el === slot.node
       ? 'slot'
-      : el.classList.contains('jp-Audio-lamp')
-        ? 'lamp'
-        : ((el as HTMLElement).dataset.vcControl ?? 'divider')
+      : ((el as HTMLElement).dataset.vcControl ?? 'divider')
   );
 }
 
 /** The pill with an empty slot (EMPTY) and with a shown item (FILLED). */
 const EMPTY = [
-  'lamp',
-  'divider',
   'mic',
   'slot',
   'divider',
@@ -88,8 +89,6 @@ const EMPTY = [
   'gear'
 ];
 const FILLED = [
-  'lamp',
-  'divider',
   'mic',
   'divider',
   'slot',
@@ -130,7 +129,7 @@ describe('VoiceStatus AudioStatus slot', () => {
 
   it('ACC-CTRL-96: an empty slot adds no divider and no width', async () => {
     await settle();
-    expect(dividers()).toBe(4);
+    expect(dividers()).toBe(3);
     expect(slot.isHidden).toBe(true);
   });
 
@@ -140,7 +139,7 @@ describe('VoiceStatus AudioStatus slot', () => {
 
     expect(button(item)).not.toBeNull();
     expect(order()).toEqual(FILLED);
-    expect(dividers()).toBe(5);
+    expect(dividers()).toBe(4);
     expect(slot.isHidden).toBe(false);
   });
 

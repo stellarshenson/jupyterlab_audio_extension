@@ -46,6 +46,11 @@ const PLAYING = {
   sink: SINK_READY
 };
 const PAUSED = { ...PLAYING, paused: true };
+const QUEUED = {
+  ...IDLE,
+  stopped: true,
+  queue: [{ id: 2, path: '/root/media/b.wav' }]
+};
 
 function response(state: object): Response {
   return new Response(JSON.stringify(state), {
@@ -88,20 +93,6 @@ function controls(widget: VoiceStatus): IControls {
   };
 }
 
-/** The leading audio-system lamp's state, read from data-vc-lamp. */
-function lamp(widget: VoiceStatus): string | undefined {
-  return widget.node.querySelector<HTMLElement>('.jp-Audio-lamp')?.dataset
-    .vcLamp;
-}
-
-/** The lamp's plain audio-system tooltip; its title and aria-label must agree. */
-function lampTitle(widget: VoiceStatus): string {
-  const element = widget.node.querySelector<HTMLElement>('.jp-Audio-lamp')!;
-  const title = element.title;
-  expect(element.getAttribute('aria-label')).toBe(title);
-  return title;
-}
-
 let request: jest.SpyInstance;
 
 beforeEach(() => {
@@ -132,20 +123,16 @@ function create(
 }
 
 describe('VoiceStatus pill', () => {
-  it('ACC-CTRL-66: one pill holds the lamp, the microphone, play/stop and pause between dividers', async () => {
+  it('ACC-CTRL-66/131-NO-LAMP: one pill leads with the microphone, then play/stop, pause and the gear between dividers, with no lamp', async () => {
     const { widget } = create();
     await settle();
 
     expect(widget.node.classList.contains('jp-Audio-status')).toBe(true);
     expect(widget.node.classList.contains('jp-Audio-pill')).toBe(true);
-    const order = Array.from(widget.node.children).map(el =>
-      el.classList.contains('jp-Audio-lamp')
-        ? 'lamp'
-        : ((el as HTMLElement).dataset.vcControl ?? 'divider')
+    const order = Array.from(widget.node.children).map(
+      el => (el as HTMLElement).dataset.vcControl ?? 'divider'
     );
     expect(order).toEqual([
-      'lamp',
-      'divider',
       'mic',
       'divider',
       'play',
@@ -154,11 +141,9 @@ describe('VoiceStatus pill', () => {
       'divider',
       'gear'
     ]);
-    const lampElement = widget.node.querySelector('.jp-Audio-lamp');
-    expect(lampElement).not.toBeNull();
-    expect(lampElement!.getAttribute('role')).toBe('img');
-    expect(lampElement!.getAttribute('aria-label')).toBe('Audio system ready');
-    expect((lampElement as HTMLElement).title).toBe('Audio system ready');
+    expect(widget.node.querySelector('.jp-Audio-lamp')).toBeNull();
+    expect(widget.node.hasAttribute('data-vc-lamp')).toBe(false);
+    expect(widget.node.querySelector('[title^="Audio system"]')).toBeNull();
     const { mic, play, pause } = controls(widget);
     expect(mic.querySelector('svg')).not.toBeNull();
     expect(play.querySelector('svg')).not.toBeNull();
@@ -306,19 +291,55 @@ describe('VoiceStatus player controls', () => {
     fresh.dispose();
   });
 
-  it('ACC-CTRL-69: both controls are disabled when the player plays nothing', async () => {
+  it('ACC-CTRL-133-IDLE-CROSS: with nothing playing, paused or queued play and pause are disabled and the root reads idle; playing, paused and queued clear it; the microphone stays enabled', async () => {
     const widget = create().widget;
     await settle();
-    const { play, pause } = controls(widget);
+    const { root, mic, play, pause } = controls(widget);
+    expect(root.dataset.vcPlayer).toBe('idle');
+    expect(root.dataset.vcSystem).toBe('on');
     expect(play.disabled).toBe(true);
     expect(pause.disabled).toBe(true);
+    expect(mic.disabled).toBe(false);
     expect(play.dataset.vcFace).toBe('play');
-    expect(lamp(widget)).toBe('ready');
+    widget.dispose();
+
+    for (const [state, mode] of [
+      [PLAYING, 'playing'],
+      [PAUSED, 'paused'],
+      [QUEUED, 'queued']
+    ] as const) {
+      request.mockImplementation(async () => response(state));
+      const other = create().widget;
+      await settle();
+      expect(controls(other).root.dataset.vcPlayer).toBe(mode);
+      other.dispose();
+    }
+  });
+
+  it('ACC-CTRL-134-QUEUE-PLAY: a stop that leaves files queued enables play with the play face, a click sends resume, and pause stays disabled without the cross', async () => {
+    request.mockImplementation(async () => response(QUEUED));
+    const widget = create().widget;
+    await settle();
+    const { root, play, pause } = controls(widget);
+    expect(root.dataset.vcPlayer).toBe('queued');
+    expect(root.dataset.vcSystem).toBe('on');
+    expect(play.disabled).toBe(false);
+    expect(play.dataset.vcFace).toBe('play');
+    expect(play.title).toBe('Play');
+    expect(pause.disabled).toBe(true);
+
+    request.mockImplementation(async () => response(PLAYING));
+    play.click();
+    await settle();
+    const [url, init] = request.mock.calls[request.mock.calls.length - 1];
+    expect(url).toBe(ROUTE);
+    expect(JSON.parse(init.body as string)).toEqual({ action: 'resume' });
+    expect(root.dataset.vcPlayer).toBe('playing');
 
     widget.dispose();
   });
 
-  it('ACC-CTRL-72/77: a missing sink blinks the amber lamp and a plain tooltip', async () => {
+  it('ACC-CTRL-77/132-FAULT-CROSS: before the 30 s settle a missing sink leaves the audio system on, the microphone enabled and a plain tooltip', async () => {
     request.mockImplementation(async () =>
       response({ ...IDLE, sink: SINK_MISSING })
     );
@@ -326,8 +347,7 @@ describe('VoiceStatus player controls', () => {
     await settle();
     const { root, mic, play, pause } = controls(widget);
 
-    expect(lamp(widget)).toBe('fault');
-    expect(lampTitle(widget)).toBe('Audio system unavailable');
+    expect(root.dataset.vcSystem).toBe('on');
     expect(mic.disabled).toBe(false);
     expect(play.classList.contains('jp-mod-error')).toBe(false);
     expect(pause.classList.contains('jp-mod-error')).toBe(false);
@@ -345,7 +365,7 @@ describe('VoiceStatus player controls', () => {
     widget.dispose();
   });
 
-  it('ACC-CTRL-72: the controls keep reporting the player state while the sink is missing', async () => {
+  it('ACC-CTRL-132-FAULT-CROSS: until the 30 s settle play and pause follow the player while the sink is missing', async () => {
     request.mockImplementation(async () =>
       response({ ...PLAYING, sink: SINK_MISSING })
     );
@@ -356,7 +376,7 @@ describe('VoiceStatus player controls', () => {
     expect(play.disabled).toBe(false);
     expect(pause.disabled).toBe(false);
     expect(play.title).toBe('Stop - Audio output is unavailable');
-    expect(lamp(playing)).toBe('fault');
+    expect(playing.node.dataset.vcSystem).toBe('on');
     playing.dispose();
 
     request.mockImplementation(async () =>
@@ -369,97 +389,38 @@ describe('VoiceStatus player controls', () => {
     expect(play.disabled).toBe(false);
     expect(pause.disabled).toBe(true);
     expect(play.title).toBe('Resume - Audio output is unavailable');
+    expect(paused.node.dataset.vcSystem).toBe('on');
     paused.dispose();
   });
 
-  it('ACC-CTRL-72: the fault lamp and the plain tooltip clear when the sink recovers', async () => {
+  it('ACC-CTRL-77: the plain tooltip clears when the sink recovers', async () => {
     request.mockImplementation(async () =>
       response({ ...PLAYING, sink: SINK_MISSING })
     );
     const widget = create().widget;
     await settle();
     const { play } = controls(widget);
-    expect(lamp(widget)).toBe('fault');
 
     request.mockImplementation(async () => response(IDLE));
     play.click(); // stop
     await settle();
-    expect(lamp(widget)).toBe('ready');
     expect(play.title).toBe('Play');
+    expect(widget.node.dataset.vcSystem).toBe('on');
 
     widget.dispose();
   });
 });
 
-describe('VoiceStatus lamp', () => {
-  it('ACC-CTRL-78: the ready lamp is filled and both controls are disabled while the player is idle', async () => {
-    const { widget } = create();
-    await settle();
-    const { play, pause } = controls(widget);
-
-    expect(lamp(widget)).toBe('ready');
-    expect(lampTitle(widget)).toBe('Audio system ready');
-    expect(play.disabled).toBe(true);
-    expect(pause.disabled).toBe(true);
-
-    widget.dispose();
-  });
-
-  it('ACC-CTRL-78: a file playing turns the lamp active and a pause returns it to ready', async () => {
-    request.mockImplementation(async () => response(PLAYING));
-    const widget = create().widget;
-    await settle();
-    const { play, pause } = controls(widget);
-    expect(lamp(widget)).toBe('active');
-    expect(lampTitle(widget)).toBe('Audio system in use');
-    expect(play.disabled).toBe(false);
-
-    request.mockImplementation(async () => response(PAUSED));
-    pause.click();
-    await settle();
-    expect(lamp(widget)).toBe('ready');
-    expect(lampTitle(widget)).toBe('Audio system ready');
-    expect(play.disabled).toBe(false);
-    expect(pause.disabled).toBe(true);
-
-    widget.dispose();
-  });
-
-  it('ACC-CTRL-78: a streaming microphone turns the lamp active and connecting does not', async () => {
-    const { widget, model } = create();
-    await settle();
-    expect(lamp(widget)).toBe('ready');
-    expect(lampTitle(widget)).toBe('Audio system ready');
-
-    model.state = 'connecting';
-    model.stateChanged.emit('connecting');
-    expect(lamp(widget)).toBe('ready');
-    expect(lampTitle(widget)).toBe('Audio system ready');
-
-    model.state = 'streaming';
-    model.stateChanged.emit('streaming');
-    expect(lamp(widget)).toBe('active');
-    expect(lampTitle(widget)).toBe('Audio system in use');
-
-    // A capture error does not change the lamp.
-    model.state = 'error';
-    model.stateChanged.emit('error');
-    expect(lamp(widget)).toBe('ready');
-    expect(lampTitle(widget)).toBe('Audio system ready');
-
-    widget.dispose();
-  });
-
-  it('ACC-CTRL-79: a deliberate shutdown is the hollow ring with both controls disabled and the plain shut-down tooltip', async () => {
+describe('VoiceStatus audio system', () => {
+  it('ACC-CTRL-77/132-FAULT-CROSS: a deliberate shutdown marks the audio system off at once, disables play and pause, keeps the microphone enabled and the plain shut-down tooltip', async () => {
     request.mockImplementation(async () =>
       response({ ...PLAYING, sink: SINK_OFF })
     );
     const widget = create().widget;
     await settle();
-    const { mic, play, pause } = controls(widget);
+    const { root, mic, play, pause } = controls(widget);
 
-    expect(lamp(widget)).toBe('off');
-    expect(lampTitle(widget)).toBe('Audio system shut down');
+    expect(root.dataset.vcSystem).toBe('off');
     expect(play.disabled).toBe(true);
     expect(pause.disabled).toBe(true);
     expect(mic.disabled).toBe(false);
@@ -474,85 +435,43 @@ describe('VoiceStatus lamp', () => {
 
     widget.dispose();
   });
-
-  it('ACC-CTRL-95-CROSSED: the pill root mirrors the lamp state and the lamp keeps its own', async () => {
-    const { widget, model } = create();
-    await settle();
-    const lampElement =
-      widget.node.querySelector<HTMLElement>('.jp-Audio-lamp')!;
-
-    expect(widget.node.dataset.vcLamp).toBe('ready');
-    expect(lampElement.dataset.vcLamp).toBe('ready');
-
-    model.state = 'streaming';
-    model.stateChanged.emit('streaming');
-    expect(widget.node.dataset.vcLamp).toBe('active');
-    expect(lampElement.dataset.vcLamp).toBe('active');
-    widget.dispose();
-
-    request.mockImplementation(async () =>
-      response({ ...IDLE, sink: SINK_MISSING })
-    );
-    const missing = create().widget;
-    await settle();
-    expect(missing.node.dataset.vcLamp).toBe('fault');
-    expect(lamp(missing)).toBe('fault');
-    expect(
-      missing.node.querySelector('.jp-Audio-lamp')!.getAttribute('data-vc-lamp')
-    ).toBe('fault');
-    missing.dispose();
-
-    request.mockImplementation(async () =>
-      response({ ...IDLE, sink: SINK_OFF })
-    );
-    const off = create().widget;
-    await settle();
-    expect(off.node.dataset.vcLamp).toBe('off');
-    expect(lamp(off)).toBe('off');
-    off.dispose();
-  });
 });
 
-describe('VoiceStatus blink limit', () => {
-  it('ACC-CTRL-73: the lamp blinks 30 s, settles to the off ring, and a later break blinks again', async () => {
+describe('VoiceStatus fault settle', () => {
+  it('ACC-CTRL-132-FAULT-CROSS: a missing sink marks the audio system off and disables play and pause at 30 s; a healthy status ends the episode and a later break waits 30 s again', async () => {
     jest.useFakeTimers();
     let state: object = { ...PLAYING, sink: SINK_MISSING };
     request.mockImplementation(async () => response(state));
 
     const widget = create().widget;
     await jest.advanceTimersByTimeAsync(0);
-    const { play, pause } = controls(widget);
-    expect(lamp(widget)).toBe('fault');
-    expect(lampTitle(widget)).toBe('Audio system unavailable');
+    const { root, play, pause } = controls(widget);
+    expect(root.dataset.vcSystem).toBe('on');
     expect(play.disabled).toBe(false);
     expect(pause.disabled).toBe(false);
 
     await jest.advanceTimersByTimeAsync(29999);
-    expect(lamp(widget)).toBe('fault');
-    expect(lampTitle(widget)).toBe('Audio system unavailable');
+    expect(root.dataset.vcSystem).toBe('on');
     expect(play.disabled).toBe(false);
     expect(pause.disabled).toBe(false);
 
     await jest.advanceTimersByTimeAsync(1);
-    expect(lamp(widget)).toBe('off');
-    expect(lampTitle(widget)).toBe('Audio system unavailable');
+    expect(root.dataset.vcSystem).toBe('off');
     expect(play.disabled).toBe(true);
     expect(pause.disabled).toBe(true);
     expect(play.title).toBe('Stop - Audio output is unavailable');
 
-    // A healthy status ends the episode; a file playing makes the lamp active.
+    // A healthy status ends the episode.
     state = { ...PLAYING, sink: SINK_READY };
     await jest.advanceTimersByTimeAsync(2000);
-    expect(lamp(widget)).toBe('active');
-    expect(lampTitle(widget)).toBe('Audio system in use');
+    expect(root.dataset.vcSystem).toBe('on');
     expect(play.disabled).toBe(false);
     expect(play.title).toBe('Stop');
 
-    // A break after the recovery starts a new blink.
+    // A break after the recovery starts a new 30 s settle.
     state = { ...PLAYING, sink: SINK_MISSING };
     await jest.advanceTimersByTimeAsync(2000);
-    expect(lamp(widget)).toBe('fault');
-    expect(lampTitle(widget)).toBe('Audio system unavailable');
+    expect(root.dataset.vcSystem).toBe('on');
     expect(play.disabled).toBe(false);
 
     widget.dispose();

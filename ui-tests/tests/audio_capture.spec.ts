@@ -228,34 +228,16 @@ test.describe('audio capture', () => {
       'title',
       'Connected - Audio capture on - streaming to server'
     );
-    // ACC-CTRL-81-BLOCK: the streaming microphone carries the active lamp's green, one
-    // hex per theme: #6dbd81 on dark, #347443 on light. The lamp follows the sink, not
-    // capture (A2 has no speaker FIFO), so compare its rule's declared colour instead.
-    const [micColour, lampColour, light] = await status.evaluate(el => {
+    // ACC-CTRL-81-BLOCK: the streaming microphone carries the live green, one hex per
+    // theme: #6dbd81 on dark, #347443 on light.
+    const [micColour, light] = await status.evaluate(el => {
       const mic = el.querySelector('[data-vc-control="mic"]') as HTMLElement;
-      const light = document.body.dataset.jpThemeLight === 'true';
-      const base = ".jp-Audio-lamp[data-vc-lamp='active']";
-      const selector = light ? `[data-jp-theme-light='true'] ${base}` : base;
-      let declared = '';
-      for (const sheet of Array.from(document.styleSheets)) {
-        for (const rule of Array.from(sheet.cssRules)) {
-          const css = rule as CSSStyleRule;
-          // CSSOM serialises attribute values with double quotes; equality keeps the
-          // light override out of the dark lookup, which includes() would match.
-          if (css.selectorText?.replace(/"/g, "'") === selector) {
-            declared = css.style.background;
-          }
-        }
-      }
-      const probe = document.createElement('span');
-      probe.style.background = declared;
-      document.body.appendChild(probe);
-      const lampColour = getComputedStyle(probe).backgroundColor;
-      probe.remove();
-      return [getComputedStyle(mic).color, lampColour, light] as const;
+      return [
+        getComputedStyle(mic).color,
+        document.body.dataset.jpThemeLight === 'true'
+      ] as const;
     });
     expect(micColour).toBe(light ? 'rgb(52, 116, 67)' : 'rgb(109, 189, 129)');
-    expect(lampColour).toBe(micColour);
     expect(await animation(page)).toBe('none');
     expect((await record(page)).liveTracks).toBe(1);
 
@@ -843,7 +825,7 @@ test.describe('player', () => {
     });
   });
 
-  test('ACC-CTRL-66/69/74/75: one pill holds the microphone and both controls, flat and disabled while the player is idle', async ({
+  test('ACC-CTRL-66/74/75/133: one pill holds the microphone and both controls, flat, and disabled while the player is idle', async ({
     page,
     baseURL
   }) => {
@@ -859,7 +841,7 @@ test.describe('player', () => {
     await expect(mic).toBeVisible();
     await expect(play).toBeVisible();
     await expect(pause).toBeVisible();
-    await expect(pill.locator('.jp-Audio-divider')).toHaveCount(4);
+    await expect(pill.locator('.jp-Audio-divider')).toHaveCount(3);
 
     // The smaller squircle: 4 px corners, 22 px controls and 15 px icons.
     expect(
@@ -917,7 +899,7 @@ test.describe('player', () => {
         node => getComputedStyle(node).backgroundColor
       )
     );
-    expect(dividers).toHaveLength(4);
+    expect(dividers).toHaveLength(3);
     for (const colour of dividers) {
       expect(colour).toBe(resolved.divider);
     }
@@ -948,43 +930,21 @@ test.describe('player', () => {
     expect(colours.idle).toBe(colours.disabled);
   });
 
-  test('ACC-PLAYER-71/ACC-CTRL-72/73/77: a missing speaker sink blinks the lamp with a plain tooltip', async ({
+  test('ACC-PLAYER-71/ACC-CTRL-77: a missing speaker sink shows the plain unavailable tooltip and leaves the chip unchanged', async ({
     page,
     baseURL
   }) => {
     await openLab(page, `${baseURL}/lab`);
     const pill = page.locator(STATUS);
     const play = pill.locator('[data-vc-control="play"]');
-    const lamp = pill.locator('.jp-Audio-lamp');
-    await expect(lamp).toHaveAttribute('data-vc-lamp', 'fault');
-    await expect(lamp).toHaveAttribute('role', 'img');
-    await expect(lamp).toHaveAttribute('title', 'Audio system unavailable');
-    await expect(lamp).toHaveAttribute(
-      'aria-label',
-      'Audio system unavailable'
-    );
-    await expect(play).not.toHaveClass(/jp-mod-error/);
-    await expect(play).toHaveAttribute('data-vc-face', 'play');
-    await expect(play).toBeDisabled();
+    // The first status response writes the tooltip.
     await expect(play).toHaveAttribute(
       'title',
       'Play - Audio output is unavailable'
     );
-    expect(await lamp.evaluate(el => getComputedStyle(el).animationName)).toBe(
-      'audio-blink'
-    );
-
-    const warn = await page.evaluate(() => {
-      const probe = document.createElement('span');
-      probe.style.color = 'var(--jp-warn-color0)';
-      document.body.appendChild(probe);
-      const colour = getComputedStyle(probe).color;
-      probe.remove();
-      return colour;
-    });
-    expect(
-      await lamp.evaluate(el => getComputedStyle(el).backgroundColor)
-    ).toBe(warn);
+    await expect(play).not.toHaveClass(/jp-mod-error/);
+    await expect(play).toHaveAttribute('data-vc-face', 'play');
+    await expect(play).toBeDisabled();
 
     // The pill's chip stays unchanged: no warning class, the border still paints the fill.
     await expect(pill).not.toHaveClass(/jp-mod-sink-error/);
@@ -993,7 +953,7 @@ test.describe('player', () => {
     );
   });
 
-  test('ACC-CTRL-78: a speaker FIFO turns the lamp ready', async ({
+  test('ACC-CTRL-133-IDLE-CROSS: with a speaker FIFO and nothing to play, play and pause carry the cross and the microphone and gear do not', async ({
     page,
     baseURL
   }) => {
@@ -1003,36 +963,58 @@ test.describe('player', () => {
     }
     await openLab(page, `${baseURL}/lab`);
     const pill = page.locator(STATUS);
-    const lamp = pill.locator('.jp-Audio-lamp');
-    const mic = pill.locator('[data-vc-control="mic"]');
     const play = pill.locator('[data-vc-control="play"]');
     const pause = pill.locator('[data-vc-control="pause"]');
-    await expect(lamp).toHaveAttribute('data-vc-lamp', 'fault');
+    await expect(play).toHaveAttribute(
+      'title',
+      'Play - Audio output is unavailable'
+    );
 
     expect(spawnSync('mkfifo', [SPEAKER_FIFO]).status).toBe(0);
     try {
-      await expect(lamp).toHaveAttribute('data-vc-lamp', 'ready', {
-        timeout: 10000
-      });
-      await expect(lamp).toHaveAttribute('title', 'Audio system ready');
+      // Only the poll that read the FIFO writes the plain title; the same render ends the
+      // settle and writes data-vc-system.
+      await expect(play).toHaveAttribute('title', 'Play', { timeout: 10000 });
+      await expect(pill).toHaveAttribute('data-vc-system', 'on');
+      await expect(pill).toHaveAttribute('data-vc-player', 'idle');
       await expect(play).toBeDisabled();
       await expect(pause).toBeDisabled();
 
-      // ACC-CTRL-95-CROSSED: the marking is shut-down only.
-      for (const control of [mic, play, pause]) {
-        const content = await control.evaluate(el => ({
-          before: getComputedStyle(el, '::before').content,
-          after: getComputedStyle(el, '::after').content
-        }));
-        expect(content.before).toBe('none');
-        expect(content.after).toBe('none');
+      const marks = await pill.evaluate(node => {
+        const fill = getComputedStyle(node).backgroundColor;
+        const read = (name: string) => {
+          const el = node.querySelector(`[data-vc-control="${name}"]`)!;
+          const before = getComputedStyle(el, '::before');
+          const after = getComputedStyle(el, '::after');
+          return {
+            before: before.content,
+            after: after.content,
+            cutout: before.backgroundColor === fill,
+            slash: after.backgroundColor === getComputedStyle(el).color
+          };
+        };
+        return {
+          mic: read('mic'),
+          play: read('play'),
+          pause: read('pause'),
+          gear: read('gear')
+        };
+      });
+      for (const crossed of [marks.play, marks.pause]) {
+        expect(crossed.after).not.toBe('none');
+        expect(crossed.cutout).toBe(true);
+        expect(crossed.slash).toBe(true);
+      }
+      for (const plain of [marks.mic, marks.gear]) {
+        expect(plain.before).toBe('none');
+        expect(plain.after).toBe('none');
       }
     } finally {
       fs.unlinkSync(SPEAKER_FIFO);
     }
   });
 
-  test('ACC-CTRL-79: a stopped marker shows the hollow off lamp with both controls disabled', async ({
+  test('ACC-CTRL-132-FAULT-CROSS: a stopped marker crosses the microphone, play and pause, disables play and pause and leaves the gear unmarked', async ({
     page,
     baseURL
   }) => {
@@ -1041,38 +1023,31 @@ test.describe('player', () => {
     }
     await openLab(page, `${baseURL}/lab`);
     const pill = page.locator(STATUS);
-    const lamp = pill.locator('.jp-Audio-lamp');
     const mic = pill.locator('[data-vc-control="mic"]');
     const play = pill.locator('[data-vc-control="play"]');
     const pause = pill.locator('[data-vc-control="pause"]');
-    await expect(lamp).toHaveAttribute('data-vc-lamp', 'fault');
+    const gear = pill.locator('[data-vc-control="gear"]');
+    await expect(play).toHaveAttribute(
+      'title',
+      'Play - Audio output is unavailable'
+    );
 
     const marker = path.join(path.dirname(SINK), '.stopped');
     fs.writeFileSync(marker, '');
     try {
-      await expect(lamp).toHaveAttribute('data-vc-lamp', 'off', {
-        timeout: 10000
-      });
-      await expect(lamp).toHaveAttribute('title', 'Audio system shut down');
-      expect(
-        await lamp.evaluate(el => getComputedStyle(el).backgroundColor)
-      ).toBe('rgba(0, 0, 0, 0)');
-      expect(
-        await lamp.evaluate(el => getComputedStyle(el).boxShadow)
-      ).toContain('0px 0px 0px 1px inset');
-      expect(
-        await lamp.evaluate(el => getComputedStyle(el).animationName)
-      ).toBe('none');
-      await expect(play).toBeDisabled();
-      await expect(pause).toBeDisabled();
+      // Only the poll that read the marker writes the shut-down title; the same render
+      // writes data-vc-system, so the 30 s settle cannot satisfy this wait.
       await expect(play).toHaveAttribute(
         'title',
-        'Play - Audio output is shut down'
+        'Play - Audio output is shut down',
+        { timeout: 10000 }
       );
+      await expect(pill).toHaveAttribute('data-vc-system', 'off');
+      await expect(play).toBeDisabled();
+      await expect(pause).toBeDisabled();
+      await expect(mic).toBeEnabled();
 
-      // ACC-CTRL-95-CROSSED: the shut-down pill marks each control with a chip-coloured
-      // cutout under a slash in the control's own colour.
-      await expect(pill).toHaveAttribute('data-vc-lamp', 'off');
+      // Each audio control carries a chip-coloured cutout under a slash in its own colour.
       const pillFill = await pill.evaluate(
         el => getComputedStyle(el).backgroundColor
       );
@@ -1091,6 +1066,9 @@ test.describe('player', () => {
         expect(marking.slashColour).toBe(marking.controlColour);
         expect(marking.cutout).toBe(pillFill);
       }
+      expect(
+        await gear.evaluate(el => getComputedStyle(el, '::after').content)
+      ).toBe('none');
     } finally {
       fs.unlinkSync(marker);
     }

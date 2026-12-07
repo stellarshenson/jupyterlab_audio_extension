@@ -194,7 +194,7 @@ After upgrading the package, restart the Jupyter server, run `jupyterlab_audio i
 
 ## Operation
 
-- click the status-bar mic (or palette **Toggle Audio Capture**) → the state shows through the icon and its tooltip (Connecting, then Connected), with the icon in the active-lamp green and no glow while streaming; the browser shows its active-mic indicator
+- click the status-bar mic (or palette **Toggle Audio Capture**) → the state shows through the icon and its tooltip (Connecting, then Connected), with the icon in the live green and no glow while streaming; the browser shows its active-mic indicator
 - `/voice` (hold or tap) records from `voicein`; one browser tab streams at a time (last-writer-wins)
 - speak at normal-to-firm volume - RMS < 0.01 transcribes poorly
 - setting **Auto-connect on startup** (`autoConnect`, Settings → Audio Capture) starts capture as JupyterLab loads; off by default

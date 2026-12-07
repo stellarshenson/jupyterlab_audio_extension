@@ -13,8 +13,8 @@ import { AudioCapture, AudioCaptureState } from './audio-capture';
 import type { AudioSummary } from './settings';
 
 const STATUS_POLL_MS = 2000;
-// The missing-sink episode blinks for this long, then the lamp settles to the off ring.
-const BLINK_MS = 30000;
+// A missing sink crosses and disables the controls after this long (ACC-CTRL-132-FAULT-CROSS).
+const SETTLE_MS = 30000;
 const SINK_UNAVAILABLE = 'Audio output is unavailable';
 const SINK_SHUT_DOWN = 'Audio output is shut down';
 
@@ -70,12 +70,13 @@ type SinkState = 'ready' | 'off' | 'missing';
 interface IPlayerState {
   paused: boolean;
   playing: unknown[];
+  queue: unknown[];
   sink: { state: SinkState };
   /** The FIFO that receives captured audio; absent from a server older than this page. */
   capture?: string;
 }
 
-type PlayerMode = 'playing' | 'paused' | 'idle';
+type PlayerMode = 'playing' | 'paused' | 'queued' | 'idle';
 
 const LABELS: Record<AudioCaptureState, string> = {
   idle: 'Disconnected',
@@ -94,6 +95,7 @@ const TITLES: Record<AudioCaptureState, string> = {
 const PLAY_LABELS: Record<PlayerMode, string> = {
   playing: 'Stop',
   paused: 'Resume',
+  queued: 'Play',
   idle: 'Play'
 };
 
@@ -111,20 +113,22 @@ const CAPTURE_WORDS: Record<AudioCaptureState, string> = {
 const PLAYER_WORDS: Record<PlayerMode, string> = {
   playing: 'Playing',
   paused: 'Paused',
+  queued: 'Nothing playing',
   idle: 'Nothing playing'
 };
 
 /**
- * Status-bar pill: an audio-system lamp, the microphone toggle, a play/stop control and a
- * pause control between hairline dividers. The lamp is the leading child and reports the
- * speaker sink: ready, off, active or fault. The microphone reflects exactly one of idle /
- * connecting / streaming / error (A4), animates per state and carries the state word and
- * guide in its tooltip. The player state is polled every 2 s; a click applies the response
- * at once so the faces change without waiting. A missing sink blinks the lamp amber for
- * 30 s, then settles it to the off ring with both controls disabled and the plain message
- * left in the play tooltip; a deliberate shutdown shows the ring at once. An optional slot,
- * the AudioStatus toolbar that other extensions fill, sits right of the microphone. The gear
- * is the last control: it asks the plugin to open the Audio Settings tab (ACC-CTRL-99).
+ * Status-bar pill: the microphone toggle, a play/stop control and a pause control between
+ * hairline dividers. The microphone reflects exactly one of idle / connecting / streaming /
+ * error (A4), animates per state and carries the state word and guide in its tooltip. The
+ * player state is polled every 2 s; a click applies the response at once so the faces change
+ * without waiting. With nothing playing, paused or queued, play and pause are crossed and
+ * disabled (ACC-CTRL-133); a queue a stop left keeps play enabled to start it (ACC-CTRL-134).
+ * A deliberate shutdown at once, and a missing sink after 30 s, cross the microphone, play
+ * and pause and disable play and pause with the plain message in the play tooltip
+ * (ACC-CTRL-132). An optional slot, the AudioStatus toolbar that other extensions fill, sits
+ * right of the microphone. The gear is the last control: it asks the plugin to open the
+ * Audio Settings tab (ACC-CTRL-99).
  */
 export class VoiceStatus extends Widget {
   constructor(
@@ -140,15 +144,10 @@ export class VoiceStatus extends Widget {
     this.addClass('jp-Audio-status');
     this.addClass('jp-Audio-pill');
 
-    this._lamp = document.createElement('span');
-    this._lamp.className = 'jp-Audio-lamp';
-    this._lamp.setAttribute('role', 'img');
     this._mic = this._createMic();
     this._play = this._createControl('play');
     this._pause = this._createControl('pause');
     this._gear = this._createGear();
-    this.node.appendChild(this._lamp);
-    this.node.appendChild(this._divider());
     this.node.appendChild(this._mic);
     this.node.appendChild(this._divider());
     this.node.appendChild(this._play);
@@ -174,7 +173,7 @@ export class VoiceStatus extends Widget {
   dispose(): void {
     window.clearInterval(this._timer);
     this._slotObserver?.disconnect();
-    this._stopBlink();
+    this._endSettle();
     this._model.stateChanged.disconnect(this._refresh, this);
     super.dispose();
   }
@@ -331,7 +330,6 @@ export class VoiceStatus extends Widget {
     this.node.title = tooltip;
     this._mic.title = tooltip;
     this._mic.setAttribute('aria-label', tooltip);
-    this._paintLamp();
     this.summaryChanged.emit(this.summary());
   }
 
@@ -347,14 +345,13 @@ export class VoiceStatus extends Widget {
       this._sink = sink.state;
     }
     if (this._sink !== 'missing') {
-      this._stopBlink();
-    } else if (!this._blinkDone && this._blinkTimer === null) {
-      this._blinkTimer = window.setTimeout(() => {
-        this._blinkTimer = null;
-        this._blinkDone = true;
-        this._paintLamp();
+      this._endSettle();
+    } else if (!this._settled && this._settleTimer === null) {
+      this._settleTimer = window.setTimeout(() => {
+        this._settleTimer = null;
+        this._settled = true;
         this._applyControls();
-      }, BLINK_MS);
+      }, SETTLE_MS);
     }
 
     const reason =
@@ -368,54 +365,30 @@ export class VoiceStatus extends Widget {
       : PLAY_LABELS[mode];
     this._play.title = label;
     this._play.setAttribute('aria-label', label);
-    this._paintLamp();
     this._applyControls();
     this.node.dataset.vcPlayer = mode;
     this.summaryChanged.emit(this.summary());
   }
 
-  /** Paints the leading lamp: amber fault during the blink, then the off ring; green while active. */
-  private _paintLamp(): void {
-    let lamp: 'ready' | 'off' | 'active' | 'fault';
-    if (this._sink === 'missing' && !this._blinkDone) {
-      lamp = 'fault';
-    } else if (this._sink === 'missing' || this._sink === 'off') {
-      lamp = 'off';
-    } else if (this._model.state === 'streaming' || this._mode === 'playing') {
-      lamp = 'active';
-    } else {
-      lamp = 'ready';
-    }
-    this._lamp.dataset.vcLamp = lamp;
-    // Mirrored on the root for the shut-down control marking in style/base.css.
-    this.node.dataset.vcLamp = lamp;
-    // The lamp names the whole audio system, not the audio-capture state.
-    const title =
-      this._sink === 'missing'
-        ? 'Audio system unavailable'
-        : this._sink === 'off'
-          ? 'Audio system shut down'
-          : lamp === 'active'
-            ? 'Audio system in use'
-            : 'Audio system ready';
-    this._lamp.title = title;
-    this._lamp.setAttribute('aria-label', title);
-  }
-
-  /** A shutdown and a settled fault disable both player controls; otherwise the mode decides. */
+  /**
+   * A shutdown and a settled fault disable both player controls and cross the microphone,
+   * play and pause; otherwise the mode decides.
+   */
   private _applyControls(): void {
-    const dead = this._sink === 'off' || this._blinkDone;
+    const dead = this._sink === 'off' || this._settled;
     this._play.disabled = dead || this._mode === 'idle';
     this._pause.disabled = dead || this._mode !== 'playing';
+    // The fault cross in style/base.css keys on this; the idle cross on data-vc-player.
+    this.node.dataset.vcSystem = dead ? 'off' : 'on';
   }
 
-  /** Ends the current broken-sink episode; a later break starts a new blink. */
-  private _stopBlink(): void {
-    if (this._blinkTimer !== null) {
-      window.clearTimeout(this._blinkTimer);
-      this._blinkTimer = null;
+  /** Ends the current broken-sink episode; a later break starts a new 30 s settle. */
+  private _endSettle(): void {
+    if (this._settleTimer !== null) {
+      window.clearTimeout(this._settleTimer);
+      this._settleTimer = null;
     }
-    this._blinkDone = false;
+    this._settled = false;
   }
 
   private async _request(action: string): Promise<void> {
@@ -436,7 +409,13 @@ export class VoiceStatus extends Widget {
       const state = (await response.json()) as IPlayerState;
       this._capture = state.capture;
       this._render(
-        state.paused ? 'paused' : state.playing.length > 0 ? 'playing' : 'idle',
+        state.paused
+          ? 'paused'
+          : state.playing.length > 0
+            ? 'playing'
+            : state.queue.length > 0
+              ? 'queued'
+              : 'idle',
         state.sink
       );
     } catch {
@@ -445,7 +424,8 @@ export class VoiceStatus extends Widget {
   }
 
   private _onPlay = (): void => {
-    void this._request(this._mode === 'paused' ? 'resume' : 'stop');
+    // resume also starts the first file of a queue a stop left (ACC-CTRL-134).
+    void this._request(this._mode === 'playing' ? 'stop' : 'resume');
   };
 
   private _onPause = (): void => {
@@ -458,7 +438,6 @@ export class VoiceStatus extends Widget {
   private _model: AudioCapture;
   private _settings: ServerConnection.ISettings;
   private _openSettings: () => void;
-  private _lamp: HTMLSpanElement;
   private _mic: HTMLButtonElement;
   private _play: HTMLButtonElement;
   private _pause: HTMLButtonElement;
@@ -468,6 +447,6 @@ export class VoiceStatus extends Widget {
   private _mode: PlayerMode = 'idle';
   private _sink: SinkState = 'ready';
   private _timer: number;
-  private _blinkTimer: number | null = null;
-  private _blinkDone = false;
+  private _settleTimer: number | null = null;
+  private _settled = false;
 }

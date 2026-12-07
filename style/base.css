@@ -4,7 +4,7 @@
     https://jupyterlab.readthedocs.io/en/stable/developer/css.html
 */
 
-/* One status-bar pill: lamp, microphone, play/stop and pause between hairline dividers. */
+/* One status-bar pill: microphone, play/stop and pause between hairline dividers. */
 .jp-Audio-status.jp-Audio-pill {
   --vc-pill-fill: color-mix(
     in srgb,
@@ -107,12 +107,17 @@
   cursor: default;
 }
 
-/* A nonfunctional audio system marks the controls: a chip-coloured cutout under a slash. */
-.jp-Audio-status[data-vc-lamp='off'] .jp-Audio-control {
+/* A broken audio system crosses the audio controls (ACC-CTRL-132-FAULT-CROSS) and nothing to
+   play crosses play and pause (ACC-CTRL-133-IDLE-CROSS): a chip-coloured cutout under a slash. */
+.jp-Audio-status[data-vc-system='off'] .jp-Audio-control,
+.jp-Audio-status[data-vc-player='idle'] [data-vc-control='play'],
+.jp-Audio-status[data-vc-player='idle'] [data-vc-control='pause'] {
   position: relative;
 }
 
-.jp-Audio-status[data-vc-lamp='off'] .jp-Audio-control::before {
+.jp-Audio-status[data-vc-system='off'] .jp-Audio-control::before,
+.jp-Audio-status[data-vc-player='idle'] [data-vc-control='play']::before,
+.jp-Audio-status[data-vc-player='idle'] [data-vc-control='pause']::before {
   content: '';
   position: absolute;
   left: 50%;
@@ -124,7 +129,9 @@
   pointer-events: none;
 }
 
-.jp-Audio-status[data-vc-lamp='off'] .jp-Audio-control::after {
+.jp-Audio-status[data-vc-system='off'] .jp-Audio-control::after,
+.jp-Audio-status[data-vc-player='idle'] [data-vc-control='play']::after,
+.jp-Audio-status[data-vc-player='idle'] [data-vc-control='pause']::after {
   content: '';
   position: absolute;
   left: 50%;
@@ -136,9 +143,9 @@
   pointer-events: none;
 }
 
-/* The gear is no audio control: a shut-down audio system leaves it unmarked. */
-.jp-Audio-status[data-vc-lamp='off'] .jp-Audio-gear::before,
-.jp-Audio-status[data-vc-lamp='off'] .jp-Audio-gear::after {
+/* The gear is no audio control: a broken audio system leaves it unmarked. */
+.jp-Audio-status[data-vc-system='off'] .jp-Audio-gear::before,
+.jp-Audio-status[data-vc-system='off'] .jp-Audio-gear::after {
   content: none;
 }
 
@@ -313,7 +320,7 @@
 }
 
 /*
-  The live microphone green of the active lamp and the streaming microphone, one per theme
+  The live green of the streaming microphone, one per theme
   (ACC-CTRL-102-LIVECOLOR); another extension reads it without importing this package.
 
   The Audio system state words, one pair per theme, so both clear WCAG AA on the card.
@@ -332,47 +339,9 @@
   --jp-Audio-value-bad: var(--jp-error-color0);
 }
 
-/* The audio-system lamp leads the pill: a 6 px disc, filled passive grey when ready. */
-.jp-Audio-lamp {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  margin: 0 7px;
-  border-radius: 50%;
-  background: #93a0aa;
-}
-
-.jp-Audio-lamp[data-vc-lamp='off'] {
-  background: transparent;
-  box-shadow: inset 0 0 0 1px #93a0aa;
-}
-
-.jp-Audio-lamp[data-vc-lamp='active'] {
-  background: var(--jp-Audio-live-color);
-}
-
-[data-jp-theme-light='true'] .jp-Audio-lamp {
-  background: #4a535b;
-}
-
-[data-jp-theme-light='true'] .jp-Audio-lamp[data-vc-lamp='off'] {
-  background: transparent;
-  box-shadow: inset 0 0 0 1px #4a535b;
-}
-
-[data-jp-theme-light='true'] .jp-Audio-lamp[data-vc-lamp='active'] {
-  background: var(--jp-Audio-live-color);
-}
-
-/* The fault rule comes last so the amber wins over the theme overrides (ACC-CTRL-72). */
-.jp-Audio-lamp[data-vc-lamp='fault'] {
-  background: var(--jp-warn-color0);
-  animation: audio-blink 1s steps(1, end) infinite;
-}
-
 /*
   The microphone segment shares the control palette (ACC-CTRL-75); its animations are
-  scoped to its own icon. connecting: blue fade | streaming: active-lamp green, no
+  scoped to its own icon. connecting: blue fade | streaming: live green, no
   animation | error: orange blink
 */
 .jp-Audio-status.jp-mod-connecting .jp-Audio-mic {
@@ -388,8 +357,8 @@
 }
 
 /* While a file plays, the stop face and the pause glyph take the stop red
-   (ACC-CTRL-130-STOP-RED); a disabled control keeps the palette grey, so the off-cross
-   slash stays grey. */
+   (ACC-CTRL-130-STOP-RED); a disabled control keeps the palette grey, so a cross slash
+   stays grey. */
 .jp-Audio-status[data-vc-player='playing']
   .jp-Audio-control[data-vc-face='stop']:not(:disabled),
 .jp-Audio-status[data-vc-player='playing']

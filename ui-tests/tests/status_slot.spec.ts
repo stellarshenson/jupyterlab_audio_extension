@@ -56,8 +56,8 @@ test('ACC-CTRL-96: an AudioStatus item renders in the pill right of the micropho
     pill.locator('.jp-Audio-slot [data-jp-item-name="slot-missing"]')
   ).toBeHidden();
 
-  // One more divider than the bare pill's four: the slot's own, left of the item.
-  await expect(pill.locator('.jp-Audio-divider')).toHaveCount(5);
+  // One more divider than the bare pill's three: the slot's own, left of the item.
+  await expect(pill.locator('.jp-Audio-divider')).toHaveCount(4);
 
   const micBox = (await mic.boundingBox())!;
   const itemBox = (await item.boundingBox())!;
@@ -135,19 +135,6 @@ test('ACC-CTRL-98-SPACING: 8 px or more of space between the pill and the status
   expect(gaps[1]).toBeGreaterThanOrEqual(8);
 });
 
-test('ACC-CTRL-123-LAMP-GAP: the lamp keeps more than 3 px of space on each side', async ({
-  page
-}) => {
-  const lamp = page.locator(`${PILL} .jp-Audio-lamp`);
-  await expect(lamp).toBeVisible();
-  const margins = await lamp.evaluate(node => {
-    const style = getComputedStyle(node);
-    return [parseFloat(style.marginLeft), parseFloat(style.marginRight)];
-  });
-  expect(margins[0]).toBeGreaterThan(3);
-  expect(margins[1]).toBeGreaterThan(3);
-});
-
 test('ACC-CTRL-99-GEAR: the gear opens one Audio Settings tab in the main area and a second click focuses it', async ({
   page
 }) => {
@@ -177,10 +164,10 @@ test('ACC-CTRL-99-GEAR: the gear opens one Audio Settings tab in the main area a
   expect(gearBox.x + gearBox.width).toBeGreaterThan(
     pillBox.x + pillBox.width - 2
   );
-  // No audio control: a shut-down audio system marks the microphone, not the gear. One
-  // evaluate, because the next status poll repaints the lamp.
+  // No audio control: a broken audio system marks the microphone, not the gear. One
+  // evaluate, because the next status poll repaints the root attribute.
   const marks = await pill.evaluate(node => {
-    node.dataset.vcLamp = 'off';
+    node.dataset.vcSystem = 'off';
     return ['mic', 'gear'].map(
       name =>
         getComputedStyle(
@@ -342,7 +329,7 @@ test('ACC-CTRL-101-CARDS: with no extension that adds a card, the board shows th
   await expect(absent).toBeHidden();
 });
 
-test('ACC-CTRL-102-LIVECOLOR: the streaming microphone and the active lamp take --jp-Audio-live-color in the light and the dark theme', async ({
+test('ACC-CTRL-102-LIVECOLOR: the streaming microphone takes --jp-Audio-live-color in the light and the dark theme', async ({
   page
 }) => {
   const pill = page.locator(PILL);
@@ -350,8 +337,7 @@ test('ACC-CTRL-102-LIVECOLOR: the streaming microphone and the active lamp take 
     page.evaluate(() =>
       (window as any).jupyterapp.commands.execute('audio:toggle')
     );
-  // The property as written, its computed colour, the microphone's and the active lamp's.
-  // The lamp follows the sink, which this runner lacks, so it is read with the active state set.
+  // The property as written, its computed colour and the microphone's.
   const colours = async () => {
     await page.evaluate(async () => {
       await document.fonts.ready;
@@ -364,19 +350,13 @@ test('ACC-CTRL-102-LIVECOLOR: the streaming microphone and the active lamp take 
       probe.style.color = 'var(--jp-Audio-live-color)';
       const live = getComputedStyle(probe).color;
       probe.remove();
-      const lamp = node.querySelector('.jp-Audio-lamp') as HTMLElement;
-      const was = lamp.dataset.vcLamp!;
-      lamp.dataset.vcLamp = 'active';
-      const active = getComputedStyle(lamp).backgroundColor;
-      lamp.dataset.vcLamp = was;
       return {
         defined: getComputedStyle(document.documentElement)
           .getPropertyValue('--jp-Audio-live-color')
           .trim(),
         live,
         mic: getComputedStyle(node.querySelector('[data-vc-control="mic"]')!)
-          .color,
-        lamp: active
+          .color
       };
     });
   };
@@ -389,18 +369,16 @@ test('ACC-CTRL-102-LIVECOLOR: the streaming microphone and the active lamp take 
   expect(await colours()).toEqual({
     defined: '#347443',
     live: 'rgb(52, 116, 67)',
-    mic: 'rgb(52, 116, 67)',
-    lamp: 'rgb(52, 116, 67)'
+    mic: 'rgb(52, 116, 67)'
   });
   await page.theme.setDarkTheme();
   expect(await colours()).toEqual({
     defined: '#6dbd81',
     live: 'rgb(109, 189, 129)',
-    mic: 'rgb(109, 189, 129)',
-    lamp: 'rgb(109, 189, 129)'
+    mic: 'rgb(109, 189, 129)'
   });
-  // The microphone and lamp rules read the property: another value on :root repaints both,
-  // in the dark and the light theme.
+  // The microphone rule reads the property: another value on :root repaints it, in the dark
+  // and the light theme.
   await page.evaluate(() =>
     document.documentElement.style.setProperty(
       '--jp-Audio-live-color',
@@ -408,13 +386,11 @@ test('ACC-CTRL-102-LIVECOLOR: the streaming microphone and the active lamp take 
     )
   );
   expect(await colours()).toMatchObject({
-    mic: 'rgb(1, 2, 3)',
-    lamp: 'rgb(1, 2, 3)'
+    mic: 'rgb(1, 2, 3)'
   });
   await page.theme.setLightTheme();
   expect(await colours()).toMatchObject({
-    mic: 'rgb(1, 2, 3)',
-    lamp: 'rgb(1, 2, 3)'
+    mic: 'rgb(1, 2, 3)'
   });
   await toggle();
 });
@@ -445,6 +421,7 @@ test.describe('ACC-CTRL-130-STOP-RED', () => {
         body: JSON.stringify({
           paused: mode === 'paused',
           playing: mode === 'idle' ? [] : [{ id: 1 }],
+          queue: [],
           sink: { state: 'ready' }
         })
       });
@@ -535,12 +512,124 @@ test.describe('ACC-CTRL-130-STOP-RED', () => {
   });
 });
 
+test.describe('ACC-CTRL-133-IDLE-CROSS/134-QUEUE-PLAY', () => {
+  // The player route must answer the widget's first status request: install it before the goto.
+  test.use({ autoGoto: false });
+
+  test('ACC-CTRL-133-IDLE-CROSS/134-QUEUE-PLAY: play and pause are crossed and disabled only with nothing playing, paused or queued; a stopped queue keeps play enabled and a click starts it', async ({
+    page,
+    baseURL
+  }) => {
+    // One player behind the route: file a plays and file b waits in the queue. A click's own
+    // response applies the new state at once, so no assertion waits on the 2 s status poll.
+    let playing = ['a'];
+    let queue = ['b'];
+    let paused = false;
+    const actions: string[] = [];
+    await page.route(/\/jupyterlab-audio-extension\/player/, async route => {
+      const action = route.request().postDataJSON().action;
+      if (action !== 'status') {
+        actions.push(action);
+      }
+      if (action === 'pause') {
+        paused = true;
+      } else if (action === 'resume') {
+        paused = false;
+        // As Player.resume: with nothing playing, the queue head starts.
+        if (playing.length === 0 && queue.length > 0) {
+          playing = queue.slice(0, 1);
+          queue = queue.slice(1);
+        }
+      } else if (action === 'stop') {
+        paused = false;
+        playing = [];
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          paused,
+          playing: playing.map(id => ({ id })),
+          queue: queue.map(id => ({ id })),
+          sink: { state: 'ready' }
+        })
+      });
+    });
+
+    const pill = page.locator(PILL);
+    const play = pill.locator('[data-vc-control="play"]');
+    const pause = pill.locator('[data-vc-control="pause"]');
+    // Per control: no cross, or whether the cutout takes the pill fill and the slash the
+    // control's own colour. One evaluate, so no status poll lands between the reads.
+    const crosses = () =>
+      pill.evaluate(node => {
+        const fill = getComputedStyle(node).backgroundColor;
+        const read = (name: string) => {
+          const el = node.querySelector(`[data-vc-control="${name}"]`)!;
+          const after = getComputedStyle(el, '::after');
+          if (after.content === 'none') {
+            return false;
+          }
+          return {
+            cutout: getComputedStyle(el, '::before').backgroundColor === fill,
+            slash: after.backgroundColor === getComputedStyle(el).color
+          };
+        };
+        return {
+          mic: read('mic'),
+          play: read('play'),
+          pause: read('pause'),
+          gear: read('gear')
+        };
+      });
+    const none = { mic: false, play: false, pause: false, gear: false };
+
+    await page.goto(`${baseURL}/lab`);
+    // The widget sets data-vc-player from the mocked route's first status response.
+    await expect(pill).toHaveAttribute('data-vc-player', 'playing');
+    expect(await crosses()).toEqual(none);
+
+    await pause.click();
+    await expect(pill).toHaveAttribute('data-vc-player', 'paused');
+    await expect(pause).toBeDisabled();
+    expect(await crosses()).toEqual(none);
+
+    await play.click();
+    await expect(pill).toHaveAttribute('data-vc-player', 'playing');
+
+    // A stop leaves b queued: play starts it, pause has nothing to pause, neither is crossed.
+    await play.click();
+    await expect(pill).toHaveAttribute('data-vc-player', 'queued');
+    await expect(play).toBeEnabled();
+    await expect(play).toHaveAttribute('data-vc-face', 'play');
+    await expect(play).toHaveAttribute('title', 'Play');
+    await expect(pause).toBeDisabled();
+    expect(await crosses()).toEqual(none);
+
+    await play.click();
+    await expect(pill).toHaveAttribute('data-vc-player', 'playing');
+    expect(actions).toEqual(['pause', 'resume', 'stop', 'resume']);
+
+    // Nothing playing, paused or queued: play and pause are disabled and crossed.
+    await play.click();
+    await expect(pill).toHaveAttribute('data-vc-player', 'idle');
+    await expect(play).toBeDisabled();
+    await expect(pause).toBeDisabled();
+    expect(await crosses()).toEqual({
+      mic: false,
+      play: { cutout: true, slash: true },
+      pause: { cutout: true, slash: true },
+      gear: false
+    });
+  });
+});
+
 test.describe('no extension fills the slot', () => {
   // The pill of a lab without dictation: no user "toolbar" setting, and the runner holds no
   // enabled extension that lists an item under "AudioStatus".
   test.use({ mockSettings: { ...galata.DEFAULT_SETTINGS } });
 
-  test('ACC-STATUS-37-UNINSTALLED: without the dictation frontend the pill holds lamp, microphone, play, pause and gear, no dictation button and no divider for it', async ({
+  test('ACC-STATUS-37-UNINSTALLED/ACC-CTRL-131-NO-LAMP: without the dictation frontend the pill holds microphone, play, pause and gear, no lamp, no dictation button and no divider for it', async ({
     page
   }) => {
     const pill = page.locator(PILL);
@@ -549,6 +638,7 @@ test.describe('no extension fills the slot', () => {
       pill.locator('[data-jp-item-name="dictation-toggle"]')
     ).toHaveCount(0);
     await expect(pill.locator('.jp-Audio-slot')).toBeHidden();
+    await expect(pill.locator('.jp-Audio-lamp')).toHaveCount(0);
     // What the pill shows, left to right: one divider between two neighbours, none for the slot.
     const shown = await pill.evaluate(node =>
       Array.from(node.children)
@@ -560,8 +650,6 @@ test.describe('no extension fills the slot', () => {
         )
     );
     expect(shown).toEqual([
-      'jp-Audio-lamp',
-      'jp-Audio-divider',
       'mic',
       'jp-Audio-divider',
       'play',

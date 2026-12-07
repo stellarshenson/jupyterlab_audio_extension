@@ -34,6 +34,7 @@ const FIFO = '/run/voice/pulseaudio.fifo';
 const IDLE = {
   paused: false,
   playing: [] as object[],
+  queue: [] as object[],
   sink: { state: 'ready' },
   capture: FIFO
 };
