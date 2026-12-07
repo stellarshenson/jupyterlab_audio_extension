@@ -102,6 +102,30 @@ describe('audio:player', () => {
     expect(described.args.properties.mode.enum).toEqual(['queue', 'now']);
   });
 
+  it("takes debug and returns the route's debug report", async () => {
+    const reply = { ...STATE, debug: { verdict: 'no failing hop' } };
+    const request = jest
+      .spyOn(ServerConnection, 'makeRequest')
+      .mockResolvedValue(
+        new Response(JSON.stringify(reply), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      );
+    const { commands } = activate();
+    const command = commands.get(PLAYER);
+    expect(command.describedBy.args.properties.debug.type).toBe('boolean');
+
+    const state = await command.execute({ action: 'status', debug: true });
+
+    const [[, init]] = request.mock.calls;
+    expect(JSON.parse(init.body as string)).toEqual({
+      action: 'status',
+      debug: true
+    });
+    expect(state).toEqual(reply);
+  });
+
   it('a refused action rejects with the message the route named', async () => {
     jest
       .spyOn(ServerConnection, 'makeRequest')

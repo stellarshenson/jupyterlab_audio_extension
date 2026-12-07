@@ -111,6 +111,11 @@ const plugin: JupyterFrontEndPlugin<void> = {
               type: 'string',
               description:
                 'For play: audio file (mp3 or wav), relative to the Jupyter root'
+            },
+            debug: {
+              type: 'boolean',
+              description:
+                'For play and status: add the debug report - file formats, the feed, queue events, per-hop counters and a verdict naming the first failing hop'
             }
           },
           required: ['action']

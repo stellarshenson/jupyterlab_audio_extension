@@ -17,7 +17,7 @@ Status: built, 2026-11-09.
 
 ## 1. Overview
 
-The server holds one player in memory, and three clients drive it through one authenticated route: the palette, the `audio:player` relay command and the `jupyterlab_audio player` CLI. The command `audio:player` takes an `action` argument and covers every operation: play, play now, pause, resume, stop, clear and status. The CLI `player` subcommand group posts the same `{action, mode?, path?}` object to the same route. The player replaces the two earlier commands `play-file` and `stop-playback`.
+The server holds one player in memory, and three clients drive it through one authenticated route: the palette, the `audio:player` relay command and the `jupyterlab_audio player` CLI. The command `audio:player` takes an `action` argument and covers every operation: play, play now, pause, resume, stop, clear and status. The CLI `player` subcommand group posts the same `{action, mode?, path?, debug?}` object to the same route; `debug: true` adds the debug report to the answer. The player replaces the two earlier commands `play-file` and `stop-playback`.
 
 Playback keeps its current path to the browser. Each playing file is one `paplay` process on the container audio; PulseAudio mixes concurrent processes; the speaker chain carries that audio to every open JupyterLab tab. The player adds ordering, mixing and control on top of a path the lab already proves.
 
@@ -68,9 +68,9 @@ An unknown action, a missing `path` on `play`, a path outside the Jupyter root, 
 
 ### 2.3 Route and palette entry
 
-The command posts `{action, mode?, path?}` to `…/jupyterlab-audio-extension/player` with `ServerConnection.makeRequest`, and returns the JSON state. The handler is authenticated with the Jupyter token and answers 400 with `{"message": …}` that names the problem for a refused request. It is registered beside the two websocket routes.
+The command posts `{action, mode?, path?, debug?}` to `…/jupyterlab-audio-extension/player` with `ServerConnection.makeRequest`, and returns the JSON state. The handler is authenticated with the Jupyter token and answers 400 with `{"message": …}` that names the problem for a refused request. It is registered beside the two websocket routes.
 
-The CLI client `jupyterlab_audio player` posts `{action, mode?, path?}` to the authenticated player route and prints the returned state.
+The CLI client `jupyterlab_audio player` posts `{action, mode?, path?, debug?}` to the authenticated player route and prints the returned state; `--debug` on play and status sends `debug: true`, which adds the debug report.
 
 One palette entry, **Stop All Audio** in category **Audio**, adds the command with `{action: "stop"}`. The command's `label` function returns `Stop All Audio` for that action and `Audio Player` otherwise. The palette resolves a label function with the item's args (`@lumino/widgets` `CommandPalette` calls `commands.label(command, args)`), so no alias command is registered; the relay reads the label with no args and gets `Audio Player`.
 
@@ -112,7 +112,7 @@ One `paplay` process per playing file. The engine holds the processes and their 
 | Position       | Wall clock since start, minus the summed paused spans; `paplay` offers no seek, so position is reported and not set |
 | Decode failure | A nonzero exit names the file and the last stderr line in the response and in the server log                        |
 
-Transport to the tabs is unchanged: `module-pipe-sink voiceout` → `/run/voice/speaker.fifo` → `SpeakerReader` → `/jupyterlab-audio-extension/speaker` → AudioWorklet in every tab. No new websocket and no new audio path.
+Transport to the tabs is unchanged: `module-pipe-sink voiceout` → `/run/voice/speaker.fifo` → `SpeakerReader` → `/jupyterlab-audio-extension/speaker` → AudioWorklet in every tab. No new websocket and no new audio path. One server process reads `speaker.fifo`, holding `.speaker.lock` beside it.
 
 The server process starts the player processes. The extension therefore starts a playback client, and the boundary in section 6 is amended to say so.
 

@@ -100,15 +100,20 @@ export class SpeakerRing {
 
   push(left: Float32Array, right: Float32Array): void {
     const capacity = this._left.length;
+    let skipped = false;
     for (let i = 0; i < left.length; i++) {
       const end = (this._start + this._size) % capacity;
       this._left[end] = left[i];
       this._right[end] = right[i];
       if (this._size === capacity) {
         this._start = (this._start + 1) % capacity; // the write replaced the oldest frame
+        skipped = true;
       } else {
         this._size++;
       }
+    }
+    if (skipped) {
+      this.skips++;
     }
   }
 
@@ -117,8 +122,12 @@ export class SpeakerRing {
     const n = left.length;
     if (!this._playing && this._size >= this._prebuffer) {
       this._playing = true;
+      this.refills++;
     }
     if (!this._playing || this._size < n) {
+      if (this._playing) {
+        this.underruns++;
+      }
       this._playing = false;
       left.fill(0);
       right.fill(0);
@@ -133,6 +142,34 @@ export class SpeakerRing {
     this._size -= n;
   }
 
+  /** The counters and the playing flag when a counter changed since the last call, else null. */
+  report(): {
+    underruns: number;
+    skips: number;
+    refills: number;
+    playing: boolean;
+  } | null {
+    const sum = this.underruns + this.skips + this.refills;
+    if (sum === this._reported) {
+      return null;
+    }
+    this._reported = sum;
+    return {
+      underruns: this.underruns,
+      skips: this.skips,
+      refills: this.refills,
+      playing: this._playing
+    };
+  }
+
+  /** Pulls that found less than one render quantum while playing. */
+  underruns = 0;
+  /** Pushes that overwrote at least one unplayed frame. */
+  skips = 0;
+  /** Prebuffer fills that started playback. */
+  refills = 0;
+
+  private _reported = 0;
   private _prebuffer: number;
   private _left: Float32Array;
   private _right: Float32Array;

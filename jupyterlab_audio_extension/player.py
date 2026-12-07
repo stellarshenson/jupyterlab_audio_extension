@@ -4,11 +4,13 @@ One ``paplay`` process per playing file; PulseAudio mixes the concurrent clients
 state lives in server memory only, and the ``/player`` route drives it.
 """
 
+import collections
 import os
 import signal
 import subprocess
 import threading
 import time
+import wave
 
 # Client name and buffer latency for every paplay process; the lab's paplay supports both.
 CLIENT_NAME = "audio-player"
@@ -50,6 +52,8 @@ class Player:
         self._next_id = 1
         self._stopped = False
         self._closed = False
+        # (clock(), text) of the latest queue events, for the debug report.
+        self._events = collections.deque(maxlen=32)
 
     # -- actions ----------------------------------------------------------------------
 
@@ -64,6 +68,7 @@ class Player:
             record = _Record(self._next_id, resolved)
             self._next_id += 1
             self._records.append(record)
+            self._event(f"play {record.id} {mode}")
             started = None
             if mode == "now":
                 started = record
@@ -90,6 +95,7 @@ class Player:
 
     def pause(self):
         with self._lock:
+            self._event("pause")
             now = self._clock()
             for record in self._records:
                 if record.state == "playing":
@@ -100,6 +106,7 @@ class Player:
 
     def resume(self):
         with self._lock:
+            self._event("resume")
             now = self._clock()
             for record in self._records:
                 if record.state == "paused":
@@ -113,6 +120,7 @@ class Player:
 
     def stop(self):
         with self._lock:
+            self._event("stop")
             self._stopped = True
             for record in self._records:
                 if record.state in ACTIVE:
@@ -121,12 +129,32 @@ class Player:
 
     def clear(self):
         with self._lock:
+            self._event("clear")
             self._records = [r for r in self._records if r.state != "queued"]
             return self._state()
 
     def status(self):
         with self._lock:
             return self._state()
+
+    def debug(self):
+        """The player hop of the debug report: each file's format, the feed, the events."""
+        with self._lock:
+            now = self._clock()
+            files = [
+                (record.id, record.path)
+                for record in self._records
+                if record.state in ACTIVE or record.state == "queued"
+            ]
+            events = [{"ago_s": round(now - at, 2), "event": text} for at, text in self._events]
+        return {
+            "files": [
+                {"id": id, "path": path, "format": _file_format(path)} for id, path in files
+            ],
+            "feed": " ".join(_paplay_argv("FILE"))
+            + " → PulseAudio default sink → speaker FIFO (s16le 48000 Hz 2 ch)",
+            "events": events,
+        }
 
     def close(self):
         """Stop every process; the extension's load and unload hook calls this."""
@@ -174,6 +202,10 @@ class Player:
     def _active(self):
         return any(record.state in ACTIVE for record in self._records)
 
+    def _event(self, text):
+        """Record a queue event; the caller holds the lock."""
+        self._events.append((self._clock(), text))
+
     # -- engine -----------------------------------------------------------------------
 
     def _resolve(self, path):
@@ -189,15 +221,8 @@ class Player:
 
     def _start(self, record):
         """Spawn paplay for a record; the caller starts the monitor under the lock."""
-        record.process = self._spawn(
-            [
-                "paplay",
-                f"--client-name={CLIENT_NAME}",
-                f"--latency-msec={LATENCY_MS}",
-                record.path,
-            ],
-            stderr=subprocess.PIPE,
-        )
+        record.process = self._spawn(_paplay_argv(record.path), stderr=subprocess.PIPE)
+        self._event(f"start {record.id} pid {record.process.pid}")
         record.state = "playing"
         record.start = self._clock()
         record.paused_total = 0.0
@@ -230,11 +255,13 @@ class Player:
             if not self._stopped:
                 self._stopped = was_stopped
             self._records.remove(record)
+            self._event(f"refused {record.id}")
         return f"Cannot play {record.path}: {error}"
 
     def _monitor(self, record):
         returncode = record.process.wait()
         with self._lock:
+            self._event(f"end {record.id} exit {returncode}")
             if record.state not in ACTIVE:
                 _close_stderr(record.process)
                 return
@@ -274,6 +301,40 @@ class Player:
                 self._start(record)
                 self._watch(record)
                 return
+
+
+def _paplay_argv(path):
+    """The playback client's command line for one file."""
+    return ["paplay", f"--client-name={CLIENT_NAME}", f"--latency-msec={LATENCY_MS}", path]
+
+
+def _file_format(path):
+    """The format of an audio file, for the debug report."""
+    try:
+        with wave.open(path, "rb") as handle:
+            rate = handle.getframerate()
+            return (
+                f"wav {rate} Hz {handle.getnchannels()} ch {handle.getsampwidth() * 8} bit "
+                f"{handle.getnframes() / rate:.3f} s"
+            )
+    except OSError as exc:
+        return f"unreadable: {exc.strerror}"
+    except (wave.Error, EOFError) as exc:
+        error = exc
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(4)
+    except OSError as exc:
+        return f"unreadable: {exc.strerror}"
+    if head.startswith(b"RIFF"):
+        return f"wav ({error})"
+    if head.startswith(b"ID3") or (len(head) > 1 and head[0] == 0xFF and head[1] >= 0xE0):
+        return "mp3"
+    if head == b"fLaC":
+        return "flac"
+    if head == b"OggS":
+        return "ogg"
+    return f"unknown (first bytes {head.hex()})"
 
 
 def _kill(process):

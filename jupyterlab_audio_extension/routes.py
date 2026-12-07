@@ -8,6 +8,7 @@ token auth.
 """
 
 import functools
+import json
 import os
 import stat
 import time
@@ -22,7 +23,7 @@ from tornado.routing import PathMatches, RuleRouter
 from tornado.websocket import WebSocketClosedError, WebSocketHandler
 
 from .sink import CAPTURE_MARKER_NAME
-from .speaker import STOP_MARKER_NAME
+from .speaker import BYTES_PER_SECOND, STOP_MARKER_NAME
 
 # Close code sent to a producer that a newer connection replaced (D3). The frontend stops
 # capture on it instead of reconnecting, so two tabs never take the stream back and forth.
@@ -42,6 +43,12 @@ CONNECTIONS_KEY = "audio_capture_connections"
 # Exact unsent bound: 0.5 s of 48 kHz stereo s16le (96,000 bytes). A chunk that would take
 # the backlog past it is dropped, so the pending bytes never exceed this.
 MAX_PENDING_SPEAKER_BYTES = 96000
+
+# Debug verdict thresholds (ACC-PLAYER-135): a reader below 0.99 of the FIFO byte rate loses
+# audio; a read gap above 341 ms (the 64 KiB pipe at 192,000 B/s) overflows the pipe sink.
+READER_RATE_FLOOR = 0.99
+PIPE_STALL_MS = 341
+TAB_SAMPLE_RATE = 48000
 
 
 class AudioCaptureWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
@@ -132,6 +139,13 @@ class SpeakerWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
     # Connected listeners; touched only on the IOLoop.
     _listeners: "set[SpeakerWebSocketHandler]" = set()
 
+    # Debug counters since the last play (ACC-PLAYER-135): bytes dropped, the backlog peak,
+    # and the tab's latest ring report with its value at that play.
+    _dropped = 0
+    _peak = 0
+    _tab = None
+    _tab_base = None
+
     def initialize(self, reader):
         self._reader = reader
         self._pending = 0  # bytes in unfinished write_message futures
@@ -159,12 +173,14 @@ class SpeakerWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
 
     def _send(self, data):
         if self._pending + len(data) > MAX_PENDING_SPEAKER_BYTES:
+            self._dropped += len(data)
             return
         try:
             future = self.write_message(data, binary=True)
         except WebSocketClosedError:
             return
         self._pending += len(data)
+        self._peak = max(self._peak, self._pending)
         future.add_done_callback(functools.partial(self._sent, len(data)))
 
     def _sent(self, size, future):
@@ -173,7 +189,39 @@ class SpeakerWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
             future.exception()  # retrieve a closed-stream error so asyncio does not log it
 
     def on_message(self, message):
-        pass  # the tab only listens
+        """Keep the tab's ring counters, sent as JSON text; ignore anything else."""
+        if not isinstance(message, str):
+            return
+        try:
+            report = json.loads(message)
+        except ValueError:
+            return
+        if isinstance(report, dict) and all(
+            type(report.get(key)) is int for key in ("underruns", "skips", "refills")
+        ):
+            self._tab = report
+
+    def _mark(self):
+        """Restart this listener's debug counters at a play."""
+        self._dropped = self._peak = 0
+        self._tab_base = self._tab
+
+    def _debug(self):
+        """This listener's server and tab hops of the debug report."""
+        tab = None
+        if self._tab is not None and self._tab_base is not None:
+            base = self._tab_base
+            delta = {
+                key: self._tab[key] - base.get(key, 0) for key in ("underruns", "skips", "refills")
+            }
+            # A ring idle at the play fills its prebuffer once for that play.
+            fills = 0 if base.get("playing") else 1
+            tab = {
+                **delta,
+                "interruptions": max(0, delta["refills"] - fills),
+                "sampleRate": self._tab.get("sampleRate"),
+            }
+        return {"dropped_bytes": self._dropped, "backlog_peak": self._peak, "tab": tab}
 
     def on_close(self):
         SpeakerWebSocketHandler._listeners.discard(self)
@@ -186,8 +234,9 @@ class SpeakerWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
 class PlayerHandler(APIHandler):
     """Drives the virtual player: one authenticated POST with a JSON body.
 
-    The body is ``{action, mode?, path?}`` and the answer is the JSON player state. A
-    refused request answers 400 with a message naming the problem.
+    The body is ``{action, mode?, path?, debug?}`` and the answer is the JSON player state;
+    ``debug: true`` adds the debug report. A refused request answers 400 with a message
+    naming the problem.
     """
 
     def initialize(self, player=None, speaker=None, capture=None):
@@ -203,6 +252,7 @@ class PlayerHandler(APIHandler):
         action = body.get("action")
         try:
             if action == "play":
+                _mark(self._speaker)
                 # play() waits START_GRACE_S on paplay; off the loop, the sockets keep moving.
                 state = await IOLoop.current().run_in_executor(
                     None, self._player.play, body.get("path"), body.get("mode", "queue")
@@ -216,7 +266,75 @@ class PlayerHandler(APIHandler):
         state["sink"] = _sink_state(self._speaker.path)
         # Where captured audio is delivered, for the settings panel (ACC-CTRL-100).
         state["capture"] = self._capture.path
+        if body.get("debug") is True:
+            state["debug"] = _debug(self._player, self._speaker, state["sink"])
         self.write(state)
+
+
+def _mark(reader):
+    """Restart the debug window of the reader and of every listener at a play."""
+    reader.mark()
+    for listener in SpeakerWebSocketHandler._listeners:
+        listener._mark()
+
+
+def _debug(player, reader, sink):
+    """The debug report (ACC-PLAYER-135): the player, reader, server and tab hops, and a
+    verdict naming the first failing hop."""
+    report = player.debug()
+    report["reader"] = reader.debug()
+    report["listeners"] = [listener._debug() for listener in SpeakerWebSocketHandler._listeners]
+    report["verdict"] = _verdict(sink, report)
+    return report
+
+
+def _verdict(sink, report):
+    """The first failing hop in path order, or 'no failing hop'."""
+    if sink["state"] != "ready":
+        return f"sink: the speaker FIFO is {sink['state']}"
+    reader = report["reader"]
+    if reader["lock"] == "refused":
+        return (
+            f"reader: this server does not read speaker.fifo; pid {reader['holder']} holds the lock"
+        )
+    if reader["lock"] == "waiting":
+        return "reader: this server has not taken the speaker lock yet"
+    if reader["other_readers"]:
+        other = reader["other_readers"][0]
+        return f"reader: second reader on speaker.fifo: pid {other['pid']} ({other['cmd']})"
+    rate = reader["rate"]
+    if rate is not None and rate < READER_RATE_FLOOR * BYTES_PER_SECOND:
+        verdict = (
+            f"reader: {rate} B/s of {BYTES_PER_SECOND} B/s, "
+            f"longest gap {reader['longest_gap_ms']} ms"
+        )
+        if reader["longest_gap_ms"] > PIPE_STALL_MS:
+            verdict += "; the pipe sink dropped audio"
+        return verdict
+    listeners = report["listeners"]
+    if not listeners:
+        return "tab: no tab listens on /speaker"
+    for index, listener in enumerate(listeners):
+        if listener["dropped_bytes"]:
+            return (
+                f"server: dropped {listener['dropped_bytes']} B for tab {index}, "
+                f"backlog peak {listener['backlog_peak']} B of {MAX_PENDING_SPEAKER_BYTES}"
+            )
+    # A tab with no report since a play has no ring counters to judge.
+    tabs = [(index, listener["tab"]) for index, listener in enumerate(listeners) if listener["tab"]]
+    for index, tab in tabs:
+        if tab["sampleRate"] != TAB_SAMPLE_RATE:
+            return f"tab {index}: audio sample rate {tab['sampleRate']}, not {TAB_SAMPLE_RATE}"
+    for index, tab in tabs:
+        if tab["interruptions"]:
+            return (
+                f"ring of tab {index}: {tab['interruptions']} interruptions "
+                f"(underruns {tab['underruns']}, refills {tab['refills']})"
+            )
+    for index, tab in tabs:
+        if tab["skips"]:
+            return f"ring of tab {index}: {tab['skips']} overflow skips"
+    return "no failing hop"
 
 
 def _sink_state(path):

@@ -56,6 +56,7 @@ class FakeWebSocket {
   onopen: ((ev: unknown) => void) | null = null;
   onclose: ((ev: unknown) => void) | null = null;
   onmessage: ((ev: unknown) => void) | null = null;
+  send = jest.fn();
   constructor(url: string) {
     this.url = url;
     FakeWebSocket.last = this;
@@ -249,6 +250,40 @@ describe('Speaker', () => {
       }
       FakeWebSocket.last._open(); // a successful connection resets the backoff
       expectReconnectAfter(500);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('ring counters', () => {
+  it('reports the ring counters with the sample rate on the /speaker socket when it opens and when they change', async () => {
+    jest.useFakeTimers(); // holds the reconnect after the drop
+    try {
+      await new Speaker(SETTINGS).start();
+      const ws = FakeWebSocket.last;
+      const port = FakeWorkletNode.last.port as any;
+      const sent = (): unknown[] =>
+        ws.send.mock.calls.map((call: string[]) => JSON.parse(call[0]));
+
+      ws._open();
+      expect(sent()).toEqual([
+        {
+          underruns: 0,
+          skips: 0,
+          refills: 0,
+          playing: false,
+          sampleRate: 48000
+        }
+      ]);
+
+      const counters = { underruns: 1, skips: 2, refills: 3, playing: true };
+      port.onmessage({ data: counters });
+      expect(sent()[1]).toEqual({ ...counters, sampleRate: 48000 });
+
+      ws._drop(1006);
+      port.onmessage({ data: { ...counters, underruns: 2 } });
+      expect(ws.send).toHaveBeenCalledTimes(2); // nothing while closed
     } finally {
       jest.useRealTimers();
     }

@@ -22,12 +22,22 @@ class VoiceSpeakerProcessor extends AudioWorkletProcessor {
     this.port.onmessage = ev => {
       const [left, right] = s16leStereoToFloat32(ev.data);
       this._ring.push(left, right);
+      this._report();
     };
+  }
+
+  // Posts the ring counters to the tab only when one changed.
+  _report() {
+    const report = this._ring.report();
+    if (report) {
+      this.port.postMessage(report);
+    }
   }
 
   process(inputs, outputs) {
     const output = outputs[0];
     this._ring.pull(output[0], output[1]);
+    this._report();
     return true;
   }
 }

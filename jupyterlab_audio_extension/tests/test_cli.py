@@ -1,8 +1,10 @@
+import argparse
 import ast
 import http.server
 import json
 import os
 import pathlib
+import re
 import socket
 import subprocess
 import sys
@@ -1199,6 +1201,125 @@ def test_player_status_json_prints_the_route_object_verbatim(player_server, caps
     assert out == player_server.replies[-1] + "\n"
     assert json.loads(out) == _STATE
     assert "\x1b[" not in out
+
+
+_DEBUG = {
+    "files": [{"id": 1, "path": "/work/a.wav", "format": "wav 48000 Hz 2 ch 16 bit 5.000 s"}],
+    "feed": "player FILE → PulseAudio default sink → speaker FIFO (s16le 48000 Hz 2 ch)",
+    "events": [
+        {"ago_s": 1.25, "event": "play 1 queue"},
+        {"ago_s": 1.2, "event": "start 1 pid 4242"},
+    ],
+    "reader": {
+        "lock": "held",
+        "holder": 421,
+        "other_readers": [{"pid": 977, "cmd": "python -m jupyter lab"}],
+        "rate": 136000,
+        "longest_gap_ms": 120,
+    },
+    "listeners": [
+        {
+            "dropped_bytes": 0,
+            "backlog_peak": 8184,
+            "tab": {
+                "underruns": 1,
+                "skips": 0,
+                "refills": 2,
+                "interruptions": 1,
+                "sampleRate": 48000,
+            },
+        }
+    ],
+    "verdict": "reader: second reader on speaker.fifo: pid 977 (python -m jupyter lab)",
+}
+
+_DEBUG_LINES = [
+    "file 1 /work/a.wav: wav 48000 Hz 2 ch 16 bit 5.000 s",
+    "feed: player FILE → PulseAudio default sink → speaker FIFO (s16le 48000 Hz 2 ch)",
+    "event 1.25 s ago: play 1 queue",
+    "event 1.20 s ago: start 1 pid 4242",
+    "reader: lock held (pid 421); other readers: 977 (python -m jupyter lab); "
+    "rate 136000 B/s of 192000; longest gap 120 ms",
+    "tab 0: server dropped 0 B, backlog peak 8184 B; underruns 1, overflow skips 0, "
+    "refills 2, interruptions 1, sample rate 48000",
+    "verdict: reader: second reader on speaker.fifo: pid 977 (python -m jupyter lab)",
+]
+
+
+def test_player_debug_prints_the_report_after_the_unchanged_line(player_server, capsys):
+    # ACC-PLAYER-135: --debug sends debug true and prints the report after the one line.
+    def respond(handler):
+        body = json.loads(handler.server.requests[-1]["body"])
+        state = dict(_STATE, debug=_DEBUG) if body.get("debug") else _STATE
+        return 200, json.dumps(state, indent=2), "application/json"
+
+    player_server.responder = respond
+    line = "playing 1 queue 1 paused no stopped no sink ready"
+    for argv in (["player", "status", "--debug"], ["player", "play", "a.wav", "--debug"]):
+        assert cli.main(argv) == 0
+        assert json.loads(player_server.requests[-1]["body"])["debug"] is True
+        assert capsys.readouterr().out.splitlines() == [line, *_DEBUG_LINES]
+
+    assert cli.main(["player", "status"]) == 0
+    assert "debug" not in json.loads(player_server.requests[-1]["body"])
+    assert capsys.readouterr().out == line + "\n"
+
+    assert cli.main(["player", "status", "--json", "--debug"]) == 0
+    out = capsys.readouterr().out
+    assert out == player_server.replies[-1] + "\n"
+    assert json.loads(out)["debug"] == _DEBUG
+
+    # A server that predates --debug answers without the report.
+    player_server.responder = lambda handler: (200, json.dumps(_STATE), "application/json")
+    assert cli.main(["player", "status", "--debug"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        line,
+        "debug: the server sent no debug report; reload the Jupyter server to load this version",
+    ]
+
+
+def _choices(parser):
+    """The subcommands of an argparse parser."""
+    return next(
+        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    ).choices
+
+
+def test_every_player_cli_action_and_option_has_an_audio_player_argument(monkeypatch):
+    # ACC-PLAYER-136: a player option added without its audio:player argument turns this red.
+    parsers = []
+
+    def capture(self, args=None, namespace=None):
+        parsers.append(self)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", capture)
+    with pytest.raises(SystemExit):
+        cli.main(["player", "status"])
+    actions = _choices(_choices(parsers[0])["player"])
+
+    index = pathlib.Path(__file__).resolve().parents[2] / "src" / "index.ts"
+    block = index.read_text().split("addCommand(PLAYER_COMMAND", 1)[1].split("execute:", 1)[0]
+    described = {
+        name: (kind, re.findall(r"'(\w+)'", enum))
+        for name, kind, enum in re.findall(
+            r"(\w+): \{\s*type: '(\w+)',(?:\s*enum: \[([^\]]*)\])?", block
+        )
+        if name != "args"
+    }
+
+    assert set(actions) <= set(described["action"][1])
+    for name, parser in actions.items():
+        for option in parser._actions:
+            if option.dest in ("help", "json"):  # --json is the command's return value
+                continue
+            if option.dest == "now":
+                assert "now" in described["mode"][1], name
+            else:
+                assert option.dest in described, (name, option.dest)
+    for name in ("play", "status"):
+        assert "debug" in {option.dest for option in actions[name]._actions}, name
+    assert described["debug"][0] == "boolean"
 
 
 def test_player_400_refusal_prints_the_server_message_and_exits_1(player_server, capsys):

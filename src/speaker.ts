@@ -40,6 +40,11 @@ export class Speaker {
       outputChannelCount: [2]
     });
     this._node.connect(ctx.destination);
+    // The worklet posts its ring counters when one changes; the server keeps the latest.
+    this._node.port.onmessage = (ev: MessageEvent) => {
+      this._counters = ev.data;
+      this._report();
+    };
     ctx.onstatechange = this._onStateChange;
     this._onStateChange();
     this._resume(); // starts at once when the page already has sticky activation
@@ -108,19 +113,31 @@ export class Speaker {
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
       this._backoff = BASE_BACKOFF_MS;
+      this._ws = ws;
+      this._report();
     };
     ws.onmessage = (ev: MessageEvent) => {
       this._held.push({ pcm: ev.data as ArrayBuffer, at: performance.now() });
       this._play();
     };
     ws.onclose = () => {
+      this._ws = null;
       const delay = this._backoff;
       this._backoff = Math.min(this._backoff * 2, MAX_BACKOFF_MS);
       window.setTimeout(() => this._connect(), delay);
     };
   }
 
+  /** Sends the ring counters and the sample rate on the open /speaker socket (ACC-PLAYER-135). */
+  private _report(): void {
+    this._ws?.send(
+      JSON.stringify({ ...this._counters, sampleRate: this._ctx.sampleRate })
+    );
+  }
+
   private readonly _serverSettings: ServerConnection.ISettings;
+  private _ws: WebSocket | null = null;
+  private _counters = { underruns: 0, skips: 0, refills: 0, playing: false };
   private _ctx!: AudioContext;
   private _node!: AudioWorkletNode;
   private _backoff = BASE_BACKOFF_MS;

@@ -139,4 +139,28 @@ describe('SpeakerRing', () => {
       [0, 0]
     ]);
   });
+
+  it('counts underruns, overflow skips and refills on a deterministic trace', () => {
+    const ring = new SpeakerRing(4, 8);
+    expect(ring.report()).toBeNull();
+    push(ring, [1, 2, 3, 4]);
+    pull(ring); // the prebuffer is full: refill 1
+    expect(ring.report()).toEqual({
+      underruns: 0,
+      skips: 0,
+      refills: 1,
+      playing: true
+    });
+    expect(ring.report()).toBeNull(); // no change since the last report
+    pull(ring);
+    pull(ring); // nothing left: underrun 1
+    push(ring, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]); // two frames over capacity: one skip
+    pull(ring); // refill 2
+    expect(ring.report()).toEqual({
+      underruns: 1,
+      skips: 1,
+      refills: 2,
+      playing: true
+    });
+  });
 });

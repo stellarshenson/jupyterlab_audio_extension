@@ -9,15 +9,26 @@ Run it with:
 
     python .github/scripts/check_auth.py
 """
+import os
 import sys
+import tempfile
 import warnings
 
 from jupyter_server.serverapp import ServerApp
 from jupyter_server.utils import JupyterServerAuthWarning
+from traitlets.config import Config
+
+# A private sink directory, so this check never starts a second reader on the live
+# speaker FIFO (DEF-SPEAK-31-CRACKLE-1); the constructor config wins over
+# ~/.jupyter, and the directory's finalizer removes it at exit.
+sink_dir = tempfile.TemporaryDirectory(prefix="check-auth-")
 
 # Initialize a server which only loads this extension and which does not allow
 # unauthenticated access.
 app = ServerApp(
+    config=Config(
+        {"AudioCapture": {"sink_path": os.path.join(sink_dir.name, "pulseaudio.fifo")}}
+    ),
     allow_unauthenticated_access=False,
     jpserver_extensions={"jupyterlab_audio_extension": True},
     # Fail loudly if the extension cannot be loaded at all, instead of silently

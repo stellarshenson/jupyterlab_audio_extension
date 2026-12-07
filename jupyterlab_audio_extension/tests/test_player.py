@@ -557,3 +557,56 @@ def test_paplay_mixes_two_now_files_and_advances_the_queue(pulse_server, tmp_pat
         assert spawned[0].poll() is not None  # the queue advanced only once a ended
     finally:
         player.close()
+
+
+def test_debug_lists_the_file_formats_the_feed_and_the_queue_events(tmp_path):
+    # ACC-PLAYER-135: the player hop of the debug report.
+    with wave.open(str(tmp_path / "a.wav"), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\0\0" * 8000)
+    (tmp_path / "b.mp3").write_bytes(b"ID3\x04" + b"\0" * 16)
+    spawn = Spawns()
+    player = Player(str(tmp_path), spawn=spawn, clock=Clock())
+    try:
+        player.play("a.wav")
+        player.play("b.mp3")  # queued behind a.wav
+        player.play("a.wav", mode="now")
+        debug = player.debug()
+
+        wav = "wav 16000 Hz 1 ch 16 bit 0.500 s"
+        assert [entry["format"] for entry in debug["files"]] == [wav, "mp3", wav]
+        assert debug["feed"] == (
+            "paplay --client-name=audio-player --latency-msec=200 FILE"
+            " → PulseAudio default sink → speaker FIFO (s16le 48000 Hz 2 ch)"
+        )
+        pid = spawn.processes[0].pid
+        assert [entry["event"] for entry in debug["events"]] == [
+            "play 1 queue",
+            f"start 1 pid {pid}",
+            "play 2 queue",
+            "play 3 now",
+            f"start 3 pid {pid}",
+        ]
+
+        # The queued file starts only once nothing plays: after both playing files end.
+        first, third = player._records[0], player._records[2]
+        spawn.processes[0].finish(0)
+        first.thread.join()
+        spawn.processes[1].finish(0)
+        third.thread.join()
+        assert [entry["event"] for entry in player.debug()["events"]][-3:] == [
+            "end 1 exit 0",
+            "end 3 exit 0",
+            f"start 2 pid {pid}",
+        ]
+
+        player.stop()
+        player._records[1].thread.join()  # the monitor of file 2 saw its SIGTERM exit
+        assert [entry["event"] for entry in player.debug()["events"]][-2:] == [
+            "stop",
+            "end 2 exit -15",
+        ]
+    finally:
+        player.close()

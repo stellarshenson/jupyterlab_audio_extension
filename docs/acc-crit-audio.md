@@ -475,6 +475,14 @@ Container audio played to the default PulseAudio sink is heard in the open Jupyt
   - log: 2026-11-07T14:23:34Z @kj added
   - log: 2026-11-07T14:23:59Z @kj closed: built in workflow tmp/workflows/stop; reason: names the six jest tests and the Galata test in full
   - log: 2026-11-07T16:43:02Z @kj live v1.1.2 in the Star Colonel's lab (record tmp/workflows/live/live3.json): 16:32:40 UTC play-file helsreach.mp3 exit 0, 16:32:46 UTC stop-playback exit 0, he answered 'Played, then stopped'; after a second reload-jupyterlab (pid 583 kept), 16:42:10 UTC play-file exit 0, heard, 16:42:20 UTC stop-playback exit 0, he answered 'Heard, stop it now'
+- [x] `ACC-SPEAK-138-ONE-READER` **One server reads the speaker FIFO** - HIGH; only one jupyter server process reads speaker.fifo at a time, held by an exclusive lock beside it; a second server logs one line, never opens the FIFO and retries the lock every 0.5 s, taking over when the holder exits; a soft reload hands the lock to the new reader
+  - evidence: test_speaker.py lock tests (second reader refused, take-over on holder exit, missing sink dir, close ends retry) and test_routes.py soft-reload handover green; private two-server repro: holder byte-exact, refused server no FIFO fd, 1 warning; make test, Galata 50 passed; review SHIP round 2
+  - related: DEF-SPEAK-31-CRACKLE-1,ACC-PLAYER-135-DEBUG
+  - test: pytest: a second reader process is refused and never opens the FIFO while the first gets every byte; a refused reader takes over when the holder exits; a soft reload hands over the lock
+  - test-tags: UNIT
+  - log: 2026-12-07T15:17:39Z @kj added
+  - log: 2026-12-07T15:39:51Z @kj owner decision 2026-12-07: one reader only; copying the stream to a second server over a socket was offered and declined
+  - log: 2026-12-07T17:32:22Z @kj closed
 
 ## H. Agent skill `AGENT`
 
@@ -651,11 +659,13 @@ Server-side virtual player: one command, a queue and parallel playback, in-memor
   - test: pytest: --debug adds the format, feed, queue and counter lines and output without it is unchanged; Jest: the ring counts underruns, overflow skips and refills on a deterministic trace
   - test-tags: UNIT
   - log: 2026-12-07T13:17:16Z @kj added
-- [ ] `ACC-PLAYER-136-CLI-PARITY` **Every player CLI option has an audio:player argument** - MEDIUM; every action and option of jupyterlab_audio player has an audio:player argument with the same effect: play PATH as path, --now as mode now, --debug as debug true with the same debug report; audio:player returns what --json prints; a player option added later gets its argument in the same change
+- [x] `ACC-PLAYER-136-CLI-PARITY` **Every player CLI option has an audio:player argument** - MEDIUM; every action and option of jupyterlab_audio player has an audio:player argument with the same effect: play PATH as path, --now as mode now, --debug as debug true with the same debug report; audio:player returns what --json prints; a player option added later gets its argument in the same change
+  - evidence: test_cli.py test_every_player_cli_action_and_option_has_an_audio_player_argument and player.spec.ts debug case green; 6 parity mutations each fail the test; make test, Galata 50 passed; review SHIP round 2
   - related: ACC-PLAYER-50-ONE-COMMAND,ACC-PLAYER-135-DEBUG
   - test: pytest: each player subcommand and option maps to an audio:player describedBy argument; Jest: audio:player with debug true posts debug and returns the debug report
   - test-tags: UNIT
   - log: 2026-12-07T14:34:33Z @kj added
+  - log: 2026-12-07T17:32:22Z @kj closed
 
 ## Playback controls (status bar) `CTRL`
 

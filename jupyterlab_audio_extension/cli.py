@@ -1180,18 +1180,67 @@ def _player_action(body: dict, json_output: bool) -> int:
         sys.stdout.write(raw if raw.endswith("\n") else raw + "\n")
     else:
         print(_summary(state))
+        if body.get("debug"):
+            debug = state.get("debug")
+            if isinstance(debug, dict):
+                print("\n".join(_debug_lines(debug)))
+            else:
+                print(
+                    "debug: the server sent no debug report; "
+                    "reload the Jupyter server to load this version"
+                )
     return 0
 
 
-def cmd_player_play(args) -> int:
-    return _player_action(
-        {"action": "play", "path": args.path, "mode": "now" if args.now else "queue"},
-        args.json,
+def _debug_lines(debug: dict) -> list:
+    """The debug report of the player route as text lines (ACC-PLAYER-135)."""
+
+    def dash(value):
+        return "-" if value is None else value
+
+    lines = [f"file {f['id']} {f['path']}: {f['format']}" for f in debug["files"]]
+    lines.append(f"feed: {debug['feed']}")
+    lines += [f"event {e['ago_s']:.2f} s ago: {e['event']}" for e in debug["events"]]
+    reader = debug["reader"]
+    others = ", ".join(f"{o['pid']} ({o['cmd']})" for o in reader["other_readers"]) or "none"
+    lines.append(
+        f"reader: lock {reader['lock']} (pid {dash(reader['holder'])}); "
+        f"other readers: {others}; rate {dash(reader['rate'])} B/s of 192000; "
+        f"longest gap {dash(reader['longest_gap_ms'])} ms"
     )
+    for index, listener in enumerate(debug["listeners"]):
+        line = (
+            f"tab {index}: server dropped {listener['dropped_bytes']} B, "
+            f"backlog peak {listener['backlog_peak']} B"
+        )
+        tab = listener["tab"]
+        if tab is None:
+            line += "; no tab counters since a play"
+        else:
+            line += (
+                f"; underruns {tab['underruns']}, overflow skips {tab['skips']}, "
+                f"refills {tab['refills']}, interruptions {tab['interruptions']}, "
+                f"sample rate {tab['sampleRate']}"
+            )
+        lines.append(line)
+    if not debug["listeners"]:
+        lines.append("tabs: none listening")
+    lines.append(f"verdict: {debug['verdict']}")
+    return lines
+
+
+def cmd_player_play(args) -> int:
+    body = {"action": "play", "path": args.path, "mode": "now" if args.now else "queue"}
+    if args.debug:
+        body["debug"] = True
+    return _player_action(body, args.json)
 
 
 def cmd_player_action(args) -> int:
-    return _player_action({"action": args.player_action}, args.json)
+    body = {"action": args.player_action}
+    if getattr(args, "debug", False):  # only status takes --debug
+        body["debug"] = True
+    return _player_action(body, args.json)
 
 
 # ------------------------------------------------------------------------------ main
@@ -1353,7 +1402,9 @@ def main(argv=None) -> int:
         "the files and the playback processes. Actions: play, pause, resume, stop, clear\n"
         "and status. Each action prints one line by default:\n"
         "  playing N queue M paused yes|no stopped yes|no sink ready|off|missing\n"
-        "--json prints the server's state object verbatim. The command finds the server\n"
+        "--json prints the server's state object verbatim. --debug on play and status adds\n"
+        "the debug report: file formats, the feed, queue events, per-hop counters and a\n"
+        "verdict naming the first failing hop. The command finds the server\n"
         "from JUPYTER_SERVER_URL, else from the one running server whose root_dir is\n"
         "JUPYTER_SERVER_ROOT, and authenticates with JUPYTERHUB_API_TOKEN, JPY_API_TOKEN,\n"
         "JUPYTER_TOKEN or that server's record. Audibility needs a connected JupyterLab\n"
@@ -1367,10 +1418,15 @@ def main(argv=None) -> int:
         "  jupyterlab_audio player resume\n"
         "  jupyterlab_audio player stop\n"
         "  jupyterlab_audio player clear\n"
-        "  jupyterlab_audio player status --json",
+        "  jupyterlab_audio player status --json\n"
+        "  jupyterlab_audio player status --debug",
         formatter_class=raw,
     )
     player_sub = p_player.add_subparsers(dest="player_action", required=True)
+    debug_help = (
+        "add the file formats, the feed, queue events, per-hop counters and a verdict naming "
+        "the first failing hop; run player status --debug after a play for that play's counters"
+    )
 
     p_play = player_sub.add_parser(
         "play",
@@ -1396,6 +1452,7 @@ def main(argv=None) -> int:
     p_play.add_argument(
         "--json", action="store_true", help="print the server's state object verbatim"
     )
+    p_play.add_argument("--debug", action="store_true", help=debug_help)
     p_play.set_defaults(func=cmd_player_play)
 
     action_help = {
@@ -1436,6 +1493,8 @@ def main(argv=None) -> int:
         action_parser.add_argument(
             "--json", action="store_true", help="print the server's state object verbatim"
         )
+        if name == "status":
+            action_parser.add_argument("--debug", action="store_true", help=debug_help)
         action_parser.set_defaults(func=cmd_player_action, player_action=name)
 
     args = parser.parse_args(argv)

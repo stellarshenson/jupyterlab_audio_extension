@@ -1,9 +1,12 @@
 import asyncio
+import copy
 import json
 import math
 import os
+import re
 import stat
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -540,6 +543,60 @@ def test_a_slow_speaker_listener_does_not_drop_data_for_another():
     assert len(fast) == 6
 
 
+@pytest.mark.parametrize("base_playing, interruptions", [(True, 2), (False, 1)])
+def test_a_listener_counts_drops_and_the_backlog_peak_and_keeps_the_tabs_report(
+    base_playing, interruptions
+):
+    # ACC-PLAYER-135: the server hop counts what _send drops and the backlog peak since the
+    # play; the tab hop is the tab's latest ring report against its value at the play.
+    import concurrent.futures
+
+    from jupyterlab_audio_extension.routes import SpeakerWebSocketHandler
+
+    handler = SpeakerWebSocketHandler.__new__(SpeakerWebSocketHandler)
+    handler._pending = 0
+    handler.write_message = lambda data, binary: concurrent.futures.Future()
+
+    def report(underruns, skips, refills, playing):
+        handler.on_message(
+            json.dumps(
+                {
+                    "underruns": underruns,
+                    "skips": skips,
+                    "refills": refills,
+                    "playing": playing,
+                    "sampleRate": 48000,
+                }
+            )
+        )
+
+    report(1, 0, 1, base_playing)
+    assert handler._debug()["tab"] is None  # no play yet: no window to judge
+    handler._mark()
+    handler.on_message("not json")
+    handler.on_message(json.dumps({"underruns": "3", "skips": 1, "refills": 3}))
+    handler.on_message(json.dumps([1, 2, 3]))
+    handler.on_message(b"\0" * 4)
+    zero = {"underruns": 0, "skips": 0, "refills": 0, "sampleRate": 48000}
+    assert handler._debug()["tab"] == {**zero, "interruptions": 0}  # nothing invalid kept
+
+    report(3, 1, 3, True)
+    for _ in range(3):
+        handler._send(b"\0" * 48000)
+    assert handler._debug() == {
+        "dropped_bytes": 48000,
+        "backlog_peak": 96000,
+        "tab": {
+            "underruns": 2,
+            "skips": 1,
+            "refills": 2,
+            # an idle ring at the play fills its prebuffer once for that play
+            "interruptions": interruptions,
+            "sampleRate": 48000,
+        },
+    }
+
+
 # -- player route ----------------------------------------------------------------------
 
 PLAYER = ("jupyterlab-audio-extension", "player")
@@ -593,6 +650,223 @@ async def test_player_route_returns_the_empty_state(jp_fetch):
     response = await _player(jp_fetch, {"action": "status"})
     assert response.code == 200
     assert _player_state(response) == EMPTY_PLAYER
+
+
+async def test_the_player_route_adds_the_debug_report_only_when_asked(jp_fetch):
+    # ACC-PLAYER-135: without debug the answer is unchanged.
+    from jupyterlab_audio_extension.routes import SpeakerWebSocketHandler
+
+    plain = json.loads((await _player(jp_fetch, {"action": "status"})).body)
+    assert list(plain) == ["paused", "stopped", "playing", "queue", "sink", "capture"]
+
+    answer = json.loads((await _player(jp_fetch, {"action": "status", "debug": True})).body)
+    debug = answer.pop("debug")
+    assert answer == plain
+    assert debug["files"] == []
+    assert debug["feed"].startswith("paplay --client-name=audio-player --latency-msec=200 FILE")
+    assert debug["events"] == []
+    assert debug["reader"] == {
+        "lock": "held",
+        "holder": os.getpid(),
+        "other_readers": [],
+        "rate": None,
+        "longest_gap_ms": None,
+    }
+    assert debug["listeners"] == [l._debug() for l in SpeakerWebSocketHandler._listeners]
+    assert debug["verdict"] == "sink: the speaker FIFO is missing"
+
+
+async def _debug_report(jp_fetch):
+    return json.loads((await _player(jp_fetch, {"action": "status", "debug": True})).body)[
+        "debug"
+    ]
+
+
+async def test_player_debug_names_a_second_reader_of_the_speaker_fifo(jp_fetch, speaker_path):
+    # ACC-PLAYER-135: a process that opened the speaker FIFO read-only, as a server without
+    # the lock does, is named; the pipe sink's read-write descriptor is not.
+    wfd = _pipe_sink(speaker_path)
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import os, sys; os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK); "
+            "print(os.getpid(), flush=True); sys.stdin.read()",
+            speaker_path,
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert int(child.stdout.readline()) == child.pid  # the child holds the FIFO open
+        debug = await _debug_report(jp_fetch)
+        [other] = debug["reader"]["other_readers"]
+        assert other["pid"] == child.pid and "python" in other["cmd"]
+        assert debug["verdict"].startswith(
+            f"reader: second reader on speaker.fifo: pid {child.pid}"
+        )
+
+        child.stdin.close()
+        child.wait()
+        debug = await _debug_report(jp_fetch)
+        assert debug["reader"]["other_readers"] == []
+        assert not debug["verdict"].startswith("reader:")
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        os.close(wfd)
+
+
+async def test_a_play_restarts_the_debug_window_and_reports_the_format_the_feed_and_the_events(
+    jp_fetch, jp_serverapp, pulse_server
+):
+    from jupyterlab_audio_extension.routes import SpeakerWebSocketHandler
+
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    _tone_wav(root / "debug-tone.wav")
+    listener = SpeakerWebSocketHandler.__new__(SpeakerWebSocketHandler)
+    listener._dropped = 4092
+    listener._tab = {
+        "underruns": 2,
+        "skips": 1,
+        "refills": 3,
+        "playing": False,
+        "sampleRate": 48000,
+    }
+    SpeakerWebSocketHandler._listeners.add(listener)
+    try:
+        body = {"action": "play", "path": "debug-tone.wav", "mode": "now", "debug": True}
+        debug = json.loads((await _player(jp_fetch, body)).body)["debug"]
+
+        assert debug["files"][0]["format"] == "wav 48000 Hz 1 ch 16 bit 5.000 s"
+        events = [entry["event"] for entry in debug["events"]]
+        assert "play 1 now" in events
+        assert any(re.fullmatch(r"start 1 pid \d+", event) for event in events)
+        # the play restarted this listener's counters
+        assert listener._debug() == {
+            "dropped_bytes": 0,
+            "backlog_peak": 0,
+            "tab": {
+                "underruns": 0,
+                "skips": 0,
+                "refills": 0,
+                "interruptions": 0,
+                "sampleRate": 48000,
+            },
+        }
+        assert listener._debug() in debug["listeners"]
+    finally:
+        SpeakerWebSocketHandler._listeners.discard(listener)
+        await _player(jp_fetch, {"action": "stop"})
+
+
+_CLEAN = {
+    "reader": {
+        "lock": "held",
+        "holder": 1,
+        "other_readers": [],
+        "rate": 192000,
+        "longest_gap_ms": 30,
+    },
+    "listeners": [
+        {
+            "dropped_bytes": 0,
+            "backlog_peak": 8184,
+            "tab": {
+                "underruns": 0,
+                "skips": 0,
+                "refills": 0,
+                "interruptions": 0,
+                "sampleRate": 48000,
+            },
+        }
+    ],
+}
+
+
+def _set(path, value):
+    def change(report):
+        *keys, last = path
+        target = report
+        for key in keys:
+            target = target[key]
+        target[last] = value
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "sink, changes, verdict",
+    [
+        ("missing", [], "sink: the speaker FIFO is missing"),
+        ("off", [], "sink: the speaker FIFO is off"),
+        (
+            "ready",
+            [_set(("reader", "lock"), "refused"), _set(("reader", "holder"), 7)],
+            "reader: this server does not read speaker.fifo; pid 7 holds the lock",
+        ),
+        (
+            "ready",
+            [_set(("reader", "lock"), "waiting"), _set(("reader", "holder"), None)],
+            "reader: this server has not taken the speaker lock yet",
+        ),
+        (
+            "ready",
+            # two failing hops: the reader comes before the server
+            [
+                _set(("reader", "other_readers"), [{"pid": 9, "cmd": "python -m jupyter lab"}]),
+                _set(("listeners", 0, "dropped_bytes"), 4092),
+            ],
+            "reader: second reader on speaker.fifo: pid 9 (python -m jupyter lab)",
+        ),
+        (
+            "ready",
+            [_set(("reader", "rate"), 136000), _set(("reader", "longest_gap_ms"), 120)],
+            "reader: 136000 B/s of 192000 B/s, longest gap 120 ms",
+        ),
+        (
+            "ready",
+            [_set(("reader", "rate"), 190000), _set(("reader", "longest_gap_ms"), 400)],
+            "reader: 190000 B/s of 192000 B/s, longest gap 400 ms; the pipe sink dropped audio",
+        ),
+        ("ready", [_set(("listeners",), [])], "tab: no tab listens on /speaker"),
+        (
+            "ready",
+            [_set(("listeners", 0, "dropped_bytes"), 4092)],
+            "server: dropped 4092 B for tab 0, backlog peak 8184 B of 96000",
+        ),
+        (
+            "ready",
+            [_set(("listeners", 0, "tab", "sampleRate"), 44100)],
+            "tab 0: audio sample rate 44100, not 48000",
+        ),
+        (
+            "ready",
+            [
+                _set(("listeners", 0, "tab", "interruptions"), 2),
+                _set(("listeners", 0, "tab", "underruns"), 2),
+                _set(("listeners", 0, "tab", "refills"), 2),
+            ],
+            "ring of tab 0: 2 interruptions (underruns 2, refills 2)",
+        ),
+        (
+            "ready",
+            [_set(("listeners", 0, "tab", "skips"), 3)],
+            "ring of tab 0: 3 overflow skips",
+        ),
+        ("ready", [_set(("listeners", 0, "tab"), None)], "no failing hop"),
+        ("ready", [], "no failing hop"),
+    ],
+)
+def test_the_debug_verdict_names_the_first_failing_hop(sink, changes, verdict):
+    from jupyterlab_audio_extension.routes import _verdict
+
+    report = copy.deepcopy(_CLEAN)
+    for change in changes:
+        change(report)
+    assert _verdict({"state": sink}, report) == verdict
 
 
 async def test_player_status_reports_where_captured_audio_is_delivered(
@@ -860,6 +1134,26 @@ def _rules_under(web_app, prefix):
         if isinstance(rule.matcher, PathMatches)
         and rule.matcher.regex.pattern.startswith(prefix)
     ]
+
+
+async def test_a_soft_reload_hands_the_speaker_lock_to_the_new_reader(
+    jp_serverapp, soft_reload, speaker_path
+):
+    # ACC-SPEAK-138: the old reader releases the lock in close(), before the new load
+    # starts its reader, which takes it in start().
+    from jupyterlab_audio_extension.speaker import SPEAKER_LOCK_NAME
+
+    settings = jp_serverapp.web_app.settings
+    first = settings["audio_capture_speaker"]
+    assert first.locked.is_set()
+    await soft_reload()
+
+    reader = settings["audio_capture_speaker"]
+    lock = os.path.join(os.path.dirname(speaker_path), SPEAKER_LOCK_NAME)
+    assert reader is not first and reader.locked.is_set()
+    assert first._lock_fd is None
+    assert len(_descriptors_on(lock)) == 1
+    assert Path(lock).read_text() == str(os.getpid())
 
 
 async def test_a_second_load_replaces_the_player(jp_serverapp, soft_reload):
