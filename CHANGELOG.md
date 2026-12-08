@@ -2,6 +2,27 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [1.0.69] - 2026-12-08
+
+Maintenance release; no functional change since 1.0.68.
+
+## [1.0.68] - 2026-12-08
+
+### Added
+
+- Capture reports a microphone track that ends (permission revoked or device unplugged) and stops cleanly instead of staying Connected
+
+### Changed
+
+- The capture worklet encodes with the tested PCM helpers, and each Galata run uses its own sink directory
+- Player, route and guardian tests wait on the events they assert instead of polling or sleeping
+
+### Fixed
+
+- The guardian log keeps one timestamped start line
+- Capture-off validate names a regular file at the sink path and prints a fix that clears it
+- The status-bar resize test drags far enough right that CI's narrower status bar clamps it
+
 ## [1.0.68rc0] - 2026-12-07
 
 Release candidate: npm `1.0.68-rc.0` under the `next` tag, PyPI `1.0.68rc0` (installed only with `pip install --pre` or an exact pin).
