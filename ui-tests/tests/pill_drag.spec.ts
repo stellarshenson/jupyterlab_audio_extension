@@ -44,6 +44,16 @@ async function waitForTakeover(page: Page): Promise<void> {
   expect(position).toBe('absolute');
 }
 
+/** Resolves after the next rendering update, so a ResizeObserver's layout has run. */
+async function nextPaint(page: Page): Promise<void> {
+  await page.evaluate(
+    () =>
+      new Promise(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve))
+      )
+  );
+}
+
 /** Injects a plain status item beside the pill and waits for the controller to place it. */
 async function injectItem(
   page: Page,
@@ -135,7 +145,6 @@ async function moveTo(
   dx: number
 ): Promise<void> {
   await page.mouse.move(point.x + dx, point.y);
-  await page.waitForTimeout(30);
 }
 
 /** Moves the held pointer in steps, so every intermediate layout runs. */
@@ -148,7 +157,6 @@ async function slideTo(
   for (let i = 1; i <= steps; i++) {
     await page.mouse.move(point.x + (dx * i) / steps, point.y);
   }
-  await page.waitForTimeout(30);
 }
 
 /** Drags the pill by dx from the handle and drops it. */
@@ -156,7 +164,6 @@ async function dragBy(page: Page, dx: number): Promise<void> {
   const point = await grab(page);
   await slideTo(page, point, dx);
   await page.mouse.up();
-  await page.waitForTimeout(50);
 }
 
 /** The right edge of an injected item in the left panel's coordinates. */
@@ -179,7 +186,7 @@ async function resizeItem(
     const el = node as HTMLElement;
     el.style.width = `${parseFloat(getComputedStyle(el).width) + d}px`;
   }, delta);
-  await page.waitForTimeout(150);
+  await nextPaint(page);
 }
 
 /** The composite value of one plugin setting, as the page's settings API holds it. */
@@ -225,7 +232,6 @@ test('ACC-CTRL-124-HANDLE-FG: the shown handle paints no background or border an
 }) => {
   await waitForTakeover(page);
   await page.locator(PILL).hover();
-  await page.waitForTimeout(750);
   const handle = page.locator(HANDLE);
   await expect(handle).toBeVisible();
   const paint = await handle.evaluate(node => {
@@ -251,12 +257,10 @@ test('ACC-CTRL-114-NO-SHIFT: the handle takes no layout space and moves neither 
 
   await page.locator(PILL).hover();
   await expect(page.locator(HANDLE)).toBeVisible();
-  await page.waitForTimeout(150);
   const during = await boxes(page);
 
   await page.mouse.move(0, 0);
   await expect(page.locator(HANDLE)).toBeHidden();
-  await page.waitForTimeout(50);
   const after = await boxes(page);
 
   for (const snapshot of [during, after]) {
@@ -411,6 +415,17 @@ test('ACC-CTRL-117/122-SNAP-SWAP: the pill snaps to the 8 px gap and the crossed
         ];
       }
     });
+    // Armed before the crossing move: the bounce's own end event, not a timeout.
+    (window as any).__vcBounce = new Promise(resolve => {
+      const neighbour = document.getElementById('vc-right-neighbour')!;
+      const done = (ev: TransitionEvent): void => {
+        if (ev.propertyName === 'left') {
+          neighbour.removeEventListener('transitionend', done);
+          resolve(null);
+        }
+      };
+      neighbour.addEventListener('transitionend', done);
+    });
   });
   await moveTo(page, point, geom.R + geom.w + 11 - beforeCross);
   expect(await pillLeft(page)).toBeCloseTo(geom.R + geom.w + 11, 0);
@@ -422,7 +437,7 @@ test('ACC-CTRL-117/122-SNAP-SWAP: the pill snaps to the 8 px gap and the crossed
     'cubic-bezier(0.34, 1.56, 0.64, 1)'
   ]);
   await page.mouse.up();
-  await page.waitForTimeout(300); // the 220 ms bounce settles
+  await page.evaluate(() => (window as any).__vcBounce); // the 220 ms bounce ends
 
   // The neighbour is packed left of the pill at the 4 px item gap, the pill 8 px after
   // it, and no item overlaps the pill at rest.
@@ -475,7 +490,6 @@ test('ACC-CTRL-129-MAGNET: a dragged pill snaps to the 8 px gap from 24 px away 
 
   // The drop keeps the snap.
   await page.mouse.up();
-  await page.waitForTimeout(50);
   expect((await pillLeft(page)) - edge).toBeCloseTo(8, 0);
 
   // Held 30 px edge to edge, the pill follows the pointer.
@@ -540,7 +554,12 @@ test('ACC-CTRL-119-STAY: the pill stays at its saved x without a drag', async ({
   await expect.poll(() => settingValue(page, 'pillX')).toBe(Math.round(saved));
 
   // Past the pill's 2 s status poll: the poll repaints the pill and moves nothing.
-  await page.waitForTimeout(2600);
+  await page.waitForResponse(response =>
+    response.url().includes('no_track_activity=1')
+  );
+  await page.evaluate(
+    () => new Promise(resolve => requestAnimationFrame(resolve))
+  );
   expect(Math.abs((await pillLeft(page)) - saved)).toBeLessThanOrEqual(0.5);
 
   for (let i = 0; i < 2; i++) {
@@ -555,7 +574,8 @@ test('ACC-CTRL-120-RESIZE: a resize clamps the pill without overwriting the save
 }) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   await waitForTakeover(page);
-  await dragBy(page, 100);
+  // The CI status bar has few right-side items, so the old 160 px saved left stayed inside the 700 px bound.
+  await dragBy(page, 1000);
   const saved = await pillLeft(page);
   await expect.poll(() => settingValue(page, 'pillX')).toBe(Math.round(saved));
 
@@ -565,11 +585,12 @@ test('ACC-CTRL-120-RESIZE: a resize clamps the pill without overwriting the save
 
   // Narrow: the pill clamps into the panel, keeping the saved x in the setting.
   await page.setViewportSize({ width: 700, height: 900 });
-  await expect.poll(() => pillLeft(page)).toBeLessThan(saved);
+  await nextPaint(page);
   const room = await page
     .locator(PILL)
     .evaluate(node => node.parentElement!.clientWidth);
   const clamped = await pillLeft(page);
+  expect(clamped).toBeLessThan(saved);
   expect(clamped).toBeGreaterThanOrEqual(0);
   expect(clamped).toBeCloseTo(room - 16 - pillWidth, 0);
   expect(clamped + pillWidth).toBeLessThanOrEqual(room + 0.5);
@@ -672,7 +693,6 @@ test('ACC-CTRL-121-SHARED: items on both sides stay uncovered and clickable at r
 
   // A drop re-packs the bar; neither neighbour is covered or made unclickable.
   await dragBy(page, 120);
-  await page.waitForTimeout(300);
   await expectClear();
   await click('vc-left-neighbour');
   await click('vc-right-neighbour');

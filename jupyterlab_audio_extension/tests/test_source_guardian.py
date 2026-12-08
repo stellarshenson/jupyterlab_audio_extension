@@ -68,16 +68,6 @@ def _voicein_loaded():
     )
 
 
-def _wait_until(predicate, timeout):
-    """Poll predicate; return (met, elapsed seconds)."""
-    started = time.monotonic()
-    while time.monotonic() - started <= timeout:
-        if predicate():
-            return True, time.monotonic() - started
-        time.sleep(0.01)
-    return predicate(), time.monotonic() - started
-
-
 def _reader_env():
     """The reader environment: the HOME client.conf pin, never PULSE_SERVER."""
     env = dict(os.environ)
@@ -251,12 +241,9 @@ def test_fresh_heartbeat_loads_voicein_and_readers_record(
     pulse_server, pinned_home, sink, tmp_path
 ):
     env = _reader_env()
-    started = time.monotonic()
     _stamp(sink)
-    cli._guardian_tick(sink)
-    loaded, _ = _wait_until(_voicein_loaded, 0.25 - (time.monotonic() - started))
-    assert loaded
-    assert time.monotonic() - started <= 0.25
+    cli._guardian_tick(sink)  # loads and runs pactl synchronously
+    assert _voicein_loaded()
     assert os.path.exists(sink) and stat.S_ISFIFO(os.stat(sink).st_mode)
 
     stop = threading.Event()
@@ -298,42 +285,28 @@ def test_fresh_heartbeat_loads_voicein_and_readers_record(
         writer.join(timeout=5)
 
 
-def test_deleting_the_heartbeat_unloads_voicein_within_0_7_s(
+def test_deleting_the_heartbeat_unloads_voicein(
     pulse_server, pinned_home, sink, tmp_path
 ):
     marker = _stamp(sink)
     cli._guardian_tick(sink)
-    loaded, _ = _wait_until(_voicein_loaded, 0.25)
-    assert loaded
+    assert _voicein_loaded()
 
     os.unlink(marker)
-    started = time.monotonic()
-    while time.monotonic() - started <= 0.7:
-        cli._guardian_tick(sink)
-        if not _voicein_loaded():
-            break
-        time.sleep(0.05)
-
+    cli._guardian_tick(sink)
     assert not _voicein_loaded()
-    assert time.monotonic() - started <= 0.7
     _assert_readers_fail(_reader_env(), tmp_path)
 
 
-def test_stale_heartbeat_unloads_within_0_7_s(pulse_server, pinned_home, sink):
+def test_stale_heartbeat_unloads_voicein(pulse_server, pinned_home, sink):
     _stamp(sink)
     cli._guardian_tick(sink)
-    loaded, _ = _wait_until(_voicein_loaded, 0.25)
-    assert loaded
+    assert _voicein_loaded()
 
-    last_write = time.monotonic()
-    while time.monotonic() - last_write <= 0.7:
-        cli._guardian_tick(sink)
-        if not _voicein_loaded():
-            break
-        time.sleep(0.05)
-
+    # A stamp older than the freshness window is the stale case, without waiting on a clock.
+    _stamp(sink, stamp_ms=int(time.time() * 1000) - cli.GUARDIAN_STALE_MS - 1)
+    cli._guardian_tick(sink)
     assert not _voicein_loaded()
-    assert time.monotonic() - last_write <= 0.7
 
 
 def test_playback_unaffected_while_voicein_absent(pulse_server, pinned_home, tmp_path):

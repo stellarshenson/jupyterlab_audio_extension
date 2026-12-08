@@ -67,11 +67,10 @@ const PLUGIN_SCHEMA = {
 const settle = (): Promise<void> =>
   new Promise(resolve => setTimeout(resolve, 0));
 
-/** Waits, for one second at most, until done() holds. */
-async function until(done: () => boolean): Promise<void> {
-  for (let tries = 0; tries < 200 && !done(); tries++) {
-    await new Promise(resolve => setTimeout(resolve, 5));
-  }
+/** Flushes the pending microtasks: promise continuations and MutationObserver callbacks. */
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
 }
 
 /** The model surface VoiceStatus reads. */
@@ -526,27 +525,35 @@ describe('AudioSettings Capture card', () => {
     expect(root().querySelector('.jp-switch-label')).toBeNull();
 
     release();
-    await until(() => switchInput().disabled === false);
     const settings = await load(PLUGIN_ID);
-    await until(() =>
+    await flushMicrotasks(); // the widget's bind runs on its own load promise
+    expect(switchInput().disabled).toBe(false);
+    expect(
       settingDescription().textContent!.includes(
         'Start microphone capture automatically'
       )
-    );
+    ).toBe(true);
     expect(switchInput().getAttribute('aria-label')).toBe(
       'Auto-connect on startup'
     );
     expect(switchInput().getAttribute('aria-checked')).toBe('false');
 
-    // A click paints the next value and saves it.
+    // A click paints the next value and saves it; the registry emits the change on save.
+    const changed = new Promise<void>(resolve => {
+      const handler = (): void => {
+        settings.changed.disconnect(handler);
+        resolve();
+      };
+      settings.changed.connect(handler);
+    });
     switchInput().click();
     expect(switchInput().getAttribute('aria-checked')).toBe('true');
-    await until(() => settings.get('autoConnect').composite === true);
+    await changed;
     expect(settings.get('autoConnect').composite).toBe(true);
 
     // A later change, as the Settings Editor makes it, repaints the switch.
     await settings.set('autoConnect', false);
-    await until(() => switchInput().getAttribute('aria-checked') === 'false');
+    await flushMicrotasks();
     expect(switchInput().getAttribute('aria-checked')).toBe('false');
 
     // The switch starts no capture now.
@@ -558,7 +565,7 @@ describe('AudioSettings Capture card', () => {
     registries([]);
     await create(IDLE, { registry: settingRegistry });
     const settings = await settingRegistry.load(PLUGIN_ID);
-    await until(() => switchInput().disabled === false);
+    await flushMicrotasks(); // the widget's bind runs on its own load promise
 
     jest
       .spyOn(settingRegistry, 'set')
@@ -566,7 +573,7 @@ describe('AudioSettings Capture card', () => {
     switchInput().click();
     expect(switchInput().getAttribute('aria-checked')).toBe('true');
 
-    await until(() => switchInput().getAttribute('aria-checked') === 'false');
+    await flushMicrotasks(); // the refused save's catch repaints the switch
     expect(switchInput().getAttribute('aria-checked')).toBe('false');
     expect(settings.get('autoConnect').composite).toBe(false);
   });
@@ -575,7 +582,8 @@ describe('AudioSettings Capture card', () => {
     registries([]);
     await create(IDLE, { registry: settingRegistry });
     const settings = await settingRegistry.load(PLUGIN_ID);
-    await until(() => toolbarList().textContent === 'No items');
+    await flushMicrotasks(); // the widget's bind renders the list
+    expect(toolbarList().textContent).toBe('No items');
     expect(
       toolbarList().querySelector('.jp-AudioSettings-empty')!.textContent
     ).toBe('No items');
@@ -586,9 +594,10 @@ describe('AudioSettings Capture card', () => {
     await settings.set('toolbar', [
       { name: 'slot-item', command: 'audio:toggle' }
     ]);
-    await until(
-      () => toolbarList().querySelectorAll('.jp-AudioSettings-row').length === 1
-    );
+    await flushMicrotasks(); // the change repaint runs before set() resolves
+    expect(
+      toolbarList().querySelectorAll('.jp-AudioSettings-row')
+    ).toHaveLength(1);
     const item = toolbarList().querySelector('.jp-AudioSettings-row')!;
     expect(item.querySelector('.jp-AudioSettings-label')!.textContent).toBe(
       'slot-item'
@@ -611,7 +620,7 @@ describe('AudioSettings Capture card', () => {
       cards: createCards(toolbarRegistry, settingRegistry)
     });
     await settingRegistry.load(CARDS_ID);
-    await until(() => titles().includes('Early'));
+    await flushMicrotasks(); // the cards' own load fills the list first
 
     expect(titles()).toEqual([...CORE, 'Early', 'Late']);
     // The empty Panel cards card hides while an extension card shows.
@@ -634,7 +643,7 @@ describe('AudioSettings Capture card', () => {
 
     releaseCards();
     await settingRegistry.load(CARDS_ID);
-    await until(() => titles().includes('Early'));
+    await flushMicrotasks(); // the gated list and its MutationObserver settle
     expect(titles()).toEqual([...CORE, 'Early']);
     expect(emptyCard().hidden).toBe(true);
   });
@@ -651,11 +660,11 @@ describe('AudioSettings Capture card', () => {
       cards: createCards(toolbarRegistry, settingRegistry)
     });
     await settingRegistry.load(CARDS_ID);
-    await until(() => titles().includes('Early'));
+    await flushMicrotasks();
     expect(titles()).toEqual([...CORE, 'Early']);
 
     made[0].dispose();
-    await until(() => !titles().includes('Early'));
+    await flushMicrotasks(); // the disposed tile leaves; the empty card follows
     expect(titles()).toEqual([...CORE, 'Panel cards']);
     expect(emptyCard().hidden).toBe(false);
   });
@@ -678,7 +687,7 @@ describe('AudioSettings Capture card', () => {
 
     // The extension registers its card while the tab is open: the card takes the place.
     toolbarRegistry.addFactory('AudioSettings', 'gone', () => card('Back'));
-    await until(() => titles().includes('Back'));
+    await flushMicrotasks(); // factoryAdded fills the tile; its MutationObserver follows
     expect(titles()).toEqual([...CORE, 'Back']);
     expect(emptyCard().hidden).toBe(true);
   });

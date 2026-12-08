@@ -122,27 +122,6 @@ def _paths(state, key):
     return [entry["path"] for entry in state[key]]
 
 
-def _wait_for(check, timeout=2.0):
-    """Poll until the monitor threads have done their work."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        value = check()
-        if value:
-            return value
-        time.sleep(0.01)
-    raise AssertionError(
-        f"the player did not reach the expected state in {timeout:g} s"
-    )
-
-
-def _wait_paths(player, key, expected, timeout=2.0):
-    def check():
-        state = player.status()
-        return state if _paths(state, key) == expected else None
-
-    return _wait_for(check, timeout)
-
-
 def test_play_queues_and_starts_the_next_file_in_order(tmp_path):
     a, b, c = _files(tmp_path, "a.wav", "b.wav", "c.wav")
     spawn = Spawns()
@@ -170,11 +149,15 @@ def test_play_queues_and_starts_the_next_file_in_order(tmp_path):
         assert len(spawn.processes) == 1  # a queued file starts no process
 
         spawn.processes[0].finish(0)
-        state = _wait_paths(player, "playing", [b])
+        player._records[0].thread.join()  # the monitor advanced the queue to b
+        state = player.status()
+        assert _paths(state, "playing") == [b]
         assert _paths(state, "queue") == [c]
 
         spawn.processes[1].finish(1)  # a failure advances the queue too
-        state = _wait_paths(player, "playing", [c])
+        player._records[1].thread.join()
+        state = player.status()
+        assert _paths(state, "playing") == [c]
         assert state["queue"] == []
     finally:
         player.close()
@@ -192,9 +175,11 @@ def test_play_now_mixes_with_what_is_playing(tmp_path):
         assert len(spawn.processes) == 2
 
         spawn.processes[0].finish(0)
-        _wait_paths(player, "playing", [b])
+        player._records[0].thread.join()
+        assert _paths(player.status(), "playing") == [b]
         spawn.processes[1].finish(0)
-        _wait_paths(player, "playing", [])
+        player._records[1].thread.join()
+        assert _paths(player.status(), "playing") == []
     finally:
         player.close()
 
@@ -268,7 +253,7 @@ def test_stop_ends_playing_keeps_the_queue_and_gates_advance(tmp_path):
 
         # a exits on SIGTERM, as real paplay does; the gate keeps the monitor from
         # starting b anyway.
-        time.sleep(0.2)
+        player._records[0].thread.join()  # a exited; its monitor chose not to advance
         assert player.status()["playing"] == []
         assert len(spawn.processes) == 1
 
@@ -305,7 +290,9 @@ def test_play_after_stop_starts_the_queue_head_before_the_new_file(tmp_path):
         assert len(spawn.processes) == 2  # a, then b; c has not started
 
         spawn.processes[1].finish(0)  # b ends; the queue advances to c
-        state = _wait_paths(player, "playing", [c])
+        player._records[1].thread.join()
+        state = player.status()
+        assert _paths(state, "playing") == [c]
         assert state["queue"] == []
     finally:
         player.close()
@@ -360,7 +347,8 @@ def test_clear_removes_the_queue_only(tmp_path):
         assert cleared["queue"] == []
 
         spawn.processes[0].finish(0)
-        _wait_paths(player, "playing", [])
+        player._records[0].thread.join()
+        assert _paths(player.status(), "playing") == []
         assert len(spawn.processes) == 1  # b and c never start
     finally:
         player.close()
@@ -551,8 +539,11 @@ def test_paplay_mixes_two_now_files_and_advances_the_queue(pulse_server, tmp_pat
         assert _paths(state, "playing") == [str(a), str(b)]
         assert _paths(state, "queue") == [str(c)]
 
-        # The daemon drains each stream with a fixed tail, so allow a few seconds.
-        state = _wait_paths(player, "playing", [str(c)], timeout=5.0)
+        # The daemon drains each stream with a fixed tail; the monitors end on exit.
+        player._records[0].thread.join()
+        player._records[1].thread.join()
+        state = player.status()
+        assert _paths(state, "playing") == [str(c)]
         assert state["queue"] == []
         assert spawned[0].poll() is not None  # the queue advanced only once a ended
     finally:

@@ -94,6 +94,15 @@ export class AudioCapture {
       return;
     }
     this._stream = stream;
+    // A track ends when the microphone permission is revoked or the device is unplugged.
+    // Stop capture and show Error instead of claiming Connected over silence.
+    for (const track of stream.getTracks()) {
+      track.addEventListener('ended', () => this._onTrackEnded(epoch, stream));
+    }
+    if (stream.getTracks().some(track => track.readyState === 'ended')) {
+      this._onTrackEnded(epoch, stream);
+      return; // the graph never starts for a dead stream
+    }
     try {
       await this._startAudioGraph();
     } catch (err) {
@@ -280,6 +289,15 @@ export class AudioCapture {
   }
 
   // -- errors / state ---------------------------------------------------------------
+
+  /** A track of the adopted stream ended: release capture and name the cause. */
+  private _onTrackEnded(epoch: number, stream: MediaStream): void {
+    if (epoch !== this._epoch || this._stream !== stream) {
+      return; // a stale stream, or a later enable/disable owns capture now
+    }
+    this.disable();
+    this._setError('Microphone disconnected or permission revoked.');
+  }
 
   private _handleGetUserMediaError(err: unknown): void {
     const name = (err as DOMException)?.name;

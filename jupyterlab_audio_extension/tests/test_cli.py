@@ -1811,19 +1811,14 @@ def test_guardian_single_owner_exits_without_a_second_process(tmp_path):
         command,
         env=env,
         cwd=str(pathlib.Path(cli.__file__).resolve().parents[1]),
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        text=True,
     )
     pidfile = tmp_path / cli.GUARDIAN_PID_NAME
     try:
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                if pidfile.read_text(encoding="ascii").strip() == str(first.pid):
-                    break
-            except OSError:
-                pass
-            time.sleep(0.05)
+        # The child's ready line names the event: the pid is written before it prints.
+        assert first.stdout.readline() == "guardian started\n"
         assert pidfile.read_text(encoding="ascii").strip() == str(first.pid)
 
         second = subprocess.run(command, env=env, capture_output=True, timeout=5)
@@ -2007,10 +2002,9 @@ def test_remove_old_rec_gate_leaves_a_foreign_file_and_fails(
 
 
 def _component_rows(
-    monkeypatch, sink, *, active, fifo, sources, default_source, guardian=True
+    monkeypatch, sink, *, active, sources, default_source, guardian=True
 ):
     monkeypatch.setattr(cli, "_capture_active", lambda path: active)
-    monkeypatch.setattr(cli, "_is_fifo", lambda path: fifo)
     monkeypatch.setattr(cli, "_guardian_running", lambda path: guardian)
     monkeypatch.setattr(cli, "_client_conf_has_default_server", lambda: True)
     monkeypatch.setattr(cli, "_client_conf_has_default_source", lambda: True)
@@ -2031,53 +2025,81 @@ def _component_rows(
     return {label: (ok, fix) for label, ok, fix in cli._component_checks(sink)}
 
 
-VOICEIN_ROWS = (
-    "source 'voicein' connected",
-    "default source is 'voicein'",
-)
-
-
 @pytest.mark.parametrize(
-    "active, fifo, sources, default_source, expected",
+    "active, path, sources, default_source, source_ok, default_ok, fifo_ok",
     [
         # capture off: the source and its FIFO are absent, the default is another source
-        (False, False, [], "auto_null.monitor", True),
+        (False, "absent", [], "auto_null.monitor", True, True, True),
         # capture off: a FIFO left by a killed daemon is the tolerated leftover
-        (False, True, [], "auto_null.monitor", True),
+        (False, "fifo", [], "auto_null.monitor", True, True, True),
         # capture on: the source and its FIFO are loaded and the default
-        (True, True, ["voicein"], "voicein", True),
+        (True, "fifo", ["voicein"], "voicein", True, True, True),
         # capture stopped but the source was left loaded
-        (False, True, ["voicein"], "voicein", False),
+        (False, "fifo", ["voicein"], "voicein", False, False, True),
         # a fresh heartbeat but the source did not load
-        (True, False, [], "voiceout.monitor", False),
+        (True, "absent", [], "voiceout.monitor", False, False, False),
+        # capture off with the source left loaded and a regular file at the sink path
+        (False, "file", ["voicein"], "auto_null.monitor", False, True, False),
     ],
 )
 def test_component_rows_are_capture_aware(
-    tmp_path, monkeypatch, active, fifo, sources, default_source, expected
+    tmp_path,
+    monkeypatch,
+    active,
+    path,
+    sources,
+    default_source,
+    source_ok,
+    default_ok,
+    fifo_ok,
 ):
+    sink = str(tmp_path / "pulseaudio.fifo")
+    if path == "fifo":
+        os.mkfifo(sink)
+    elif path == "file":
+        with open(sink, "wb"):
+            pass
     rows = _component_rows(
         monkeypatch,
-        "/run/voice/pulseaudio.fifo",
+        sink,
         active=active,
-        fifo=fifo,
         sources=sources,
         default_source=default_source,
     )
 
-    for row in VOICEIN_ROWS:
-        assert rows[row][0] is expected, row
-        if not expected:
-            assert "jupyterlab_audio start -d" in rows[row][1]
-    # At rest a FIFO is the tolerated leftover; while capture runs it must be a real FIFO.
-    assert rows["FIFO /run/voice/pulseaudio.fifo"][0] is (fifo if active else True)
+    if active:
+        source_row = f"source '{cli.SOURCE_NAME}' connected"
+        default_row = f"default source is '{cli.SOURCE_NAME}'"
+        fifo_row = f"FIFO {sink}"
+    else:
+        source_row = (
+            f"source '{cli.SOURCE_NAME}' connected"
+            if sources
+            else f"source '{cli.SOURCE_NAME}' absent (no capture runs)"
+        )
+        default_row = f"default source is '{default_source}' (capture off)"
+        if path == "file":
+            fifo_row = f"FIFO {sink} exists and is not a FIFO"
+        elif os.path.exists(sink):
+            fifo_row = f"FIFO {sink}"
+        else:
+            fifo_row = f"FIFO {sink} not present (capture off)"
+    assert rows[source_row][0] is source_ok, source_row
+    assert rows[default_row][0] is default_ok, default_row
+    assert rows[fifo_row][0] is fifo_ok, fifo_row
+    if path == "file":
+        assert f"remove the file at {sink}" in rows[fifo_row][1]
+    if not source_ok:
+        assert "jupyterlab_audio start -d" in rows[source_row][1]
 
 
 def test_component_rows_carry_the_guardian_and_pin_and_no_rec_gate(tmp_path, monkeypatch):
+    sink = str(tmp_path / "pulseaudio.fifo")
+    os.mkfifo(sink)
     rows = _component_rows(
         monkeypatch,
-        "/run/voice/pulseaudio.fifo",
+        sink,
         active=True,
-        fifo=True,
         sources=["voicein"],
         default_source="voicein",
     )
@@ -2088,11 +2110,12 @@ def test_component_rows_carry_the_guardian_and_pin_and_no_rec_gate(tmp_path, mon
 
 
 def test_component_rows_report_the_guardian_liveness(tmp_path, monkeypatch):
+    sink = str(tmp_path / "pulseaudio.fifo")
+    os.mkfifo(sink)
     rows = _component_rows(
         monkeypatch,
-        "/run/voice/pulseaudio.fifo",
+        sink,
         active=True,
-        fifo=True,
         sources=["voicein"],
         default_source="voicein",
         guardian=False,

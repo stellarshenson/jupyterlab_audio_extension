@@ -18,6 +18,7 @@ if os.path.exists(path) and stat.S_ISFIFO(os.stat(path).st_mode):
     os.unlink(path)  # stale FIFO from an interrupted run
 os.mkfifo(path)
 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+print("ready", flush=True)  # the FIFO exists and is open; the test waits for this line
 
 
 def stop(*_):

@@ -75,6 +75,28 @@ Automated tests and the state they leave behind
   - log: 2026-12-07T20:52:56Z @kj added
   - log: 2026-12-07T20:53:06Z @kj edited test-tags added "UNIT"
   - log: 2026-12-08T11:25:38Z @kj closed
+- [x] `DEF-TEST-38-FIFOREADER-ERROR` **FifoReader's exit-before-ready message names an empty cause** - MINOR; the FifoReader close rejection reads `fifo_reader.py exited before ready: ` with an empty cause; cause `_error` lost its only writer when the error handler changed to reject; fix delete the field, the `last()` check and the interpolation; `ui-tests/tests/audio_capture.spec.ts`
+  - evidence: targeted Galata tests/audio_capture.spec.ts exit 0, 20 passed 2 skipped 0 failed 0 flaky; jlpm lint:check exit 0; the close rejection reads exactly 'fifo_reader.py exited before ready' at audio_capture.spec.ts:119-121
+  - repro: make FifoReader's child exit before its ready line; the close rejection ends at 'ready: ' with no cause
+  - test-tags: FUNCTIONAL
+  - root-cause: 2026-12-08T14:43:11Z @kj the error handler now rejects instead of writing `_error`; the field, the `last()` throw and the message interpolation kept reading a value no code assigns (audio_capture.spec.ts:121,144-145,195)
+  - log: 2026-12-08T14:43:11Z @kj added
+  - log: 2026-12-08T14:46:44Z @kj closed: fixed: the dead field and check are deleted; the rejection names only the exit-before-ready fault
+- [x] `DEF-TEST-39-GUARDIAN-NAMES` **Two guardian test names claim a 0.7 s bound the bodies do not measure** - MINOR; `test_deleting_the_heartbeat_unloads_voicein_within_0_7_s` and `test_stale_heartbeat_unloads_within_0_7_s` claim a 0.7 s bound their bodies do not measure; cause the tests now assert one synchronous `_guardian_tick`; fix rename both without the bound; `jupyterlab_audio_extension/tests/test_source_guardian.py`
+  - evidence: make test exit 0: pytest 255 passed including test_deleting_the_heartbeat_unloads_voicein and test_stale_heartbeat_unloads_voicein; renamed at test_source_guardian.py:288 and :301
+  - repro: read the two test names; neither body times the unload
+  - test-tags: INTEGRATION
+  - root-cause: 2026-12-08T14:43:12Z @kj the event sweep replaced the bounded wait with one synchronous `_guardian_tick` (test_source_guardian.py:288-309); only the names claim 0.7 s
+  - log: 2026-12-08T14:43:12Z @kj added
+  - log: 2026-12-08T14:46:45Z @kj closed: fixed: both tests renamed without the 0.7 s claim; no timer added
+- [x] `DEF-TEST-40-G7-FLAG` **G7's post-2 s re-check passes when a tab stopped playing** - MINOR; G7's post-2 s re-check passes when a tab stopped playing; cause `tapSpeaker` sets `spk.playing` only on a true report, so an underrun `playing:false` never clears it; fix set the flag from every report, keep the waiter resolve under the true branch; `ui-tests/tests/audio_capture.spec.ts`
+  - evidence: targeted Galata tests/audio_capture.spec.ts exit 0, 20 passed 2 skipped 0 failed 0 flaky, G7 green; tapSpeaker sets playing from every report at audio_capture.spec.ts:495; lint:check exit 0
+  - repro: run G7, stop the first tab's feed after the second opens; the post-2 s wait still passes
+  - test-tags: FUNCTIONAL
+  - root-cause: 2026-12-08T14:43:14Z @kj `tapSpeaker` port listener set `spk.playing` only on a true report (audio_capture.spec.ts:500); a `playing:false` underrun report was ignored, so `awaitSpeakerPlaying` reported a stale start
+  - log: 2026-12-08T14:43:14Z @kj added
+  - log: 2026-12-08T14:46:45Z @kj closed: fixed: the playing flag follows every report, so an underrun clears it
+  - log: 2026-12-08T14:53:30Z @kj edited evidence "targeted Galata tests/audio_capture.spec.ts exit 0, 20 passed 2 skipped 0 failed 0 flaky, G7 green; tapSpeaker sets playing from every report at audio_capture.spec.ts:499; lint:check exit 0" -> "targeted Galata tests/audio_capture.spec.ts exit 0, 20 passed 2 skipped 0 failed 0 flaky, G7 green; tapSpeaker sets playing from every report at audio_capture.spec.ts:495; lint:check exit 0"
 
 ## Server bridge `BRIDGE`
 
@@ -224,6 +246,20 @@ jupyterlab_audio install, start, stop and validate
   - log: 2026-11-07T07:33:46Z @kj the Star Colonel ordered the fix on 2026-11-07: install exits with an error when a required package is missing and apt-get is absent
   - log: 2026-11-07T07:33:46Z @kj closed: fixed: with no apt-get on PATH, install returns 1 when a package row of validate fails, 0 when every package is installed
   - log: 2026-11-11T23:47:58Z @kj amended text "with no apt-get on PATH install installs no package, prints 'apt-get not found - install these with your platform's package manager:' and 'Done.', and exits 0, which the top-level help lists as success; `jupyterlab_voice_capture_extension/cli.py`" -> "with no apt-get on PATH install installs no package, prints 'apt-get not found - install these with your platform's package manager:' and 'Done.', and exits 0, which the top-level help lists as success; `jupyterlab_audio_extension/cli.py`"; reason: module renamed
+- [x] `DEF-CLI-37-GUARDIAN-DUP` **guardian start appends a bare duplicate of the started line to .guardian.log** - MINOR; start -d appends a bare duplicate of the guardian started line to .guardian.log; findings 1 and 6 share this defect; cause `_start_guardian` passes the log as stdout while cmd_guardian prints the ready line; fix stdout=DEVNULL, stderr=log; `jupyterlab_audio_extension/cli.py`
+  - evidence: make test exit 0: pytest 255 passed, Jest 123 passed; test_cli.py::test_guardian_single_owner_exits_without_a_second_process reads the ready line from its own pipe; stdout=DEVNULL at cli.py:370
+  - repro: run jupyterlab_audio start -d; read .guardian.log - the started line appears twice, the second without a timestamp
+  - test-tags: INTEGRATION
+  - root-cause: 2026-12-08T14:43:08Z @kj `_start_guardian` opens .guardian.log and passes it as the spawned guardian stdout (cli.py:370); cmd_guardian prints the ready line (cli.py:515), so every daemon start appends both rows
+  - log: 2026-12-08T14:43:08Z @kj added
+  - log: 2026-12-08T14:46:44Z @kj closed: fixed: the daemon's stdout goes to DEVNULL, stderr keeps the log; the ready line stays for a caller's pipe
+- [x] `DEF-CLI-41-FIFO-LABEL` **Capture-off validate labels a regular file at the sink a FIFO and prints a fix that cannot clear it** - MINOR; with capture off and a regular file at the sink, validate labels it `FIFO <sink>` and prints a fix that cannot clear it; cause the capture-off branch kept the generic label and fix for a non-FIFO; fix name the fault and print `remove the file at <sink>`; `jupyterlab_audio_extension/cli.py`
+  - evidence: make test exit 0: pytest 255 passed including test_component_rows_are_capture_aware, which asserts the label and the remove-file fix at test_cli.py:2081-2091; label at cli.py:729
+  - repro: capture off, put a regular file at the sink path, run jupyterlab_audio validate; the row is red, labelled FIFO, and the fix says start -d
+  - test-tags: UNIT
+  - root-cause: 2026-12-08T14:43:15Z @kj the capture-off branch normalized `fifo_ok` to False for an existing non-FIFO but kept `fifo_label` and the single fix (cli.py:727-744); `_guardian_tick` unlinks only a FIFO (cli.py:457-462), so the printed fix cannot clear it
+  - log: 2026-12-08T14:43:15Z @kj added
+  - log: 2026-12-08T14:46:46Z @kj closed: fixed: the non-FIFO row names the fault and prints the removal fix
 
 ## Speaker output `SPEAK`
 
@@ -251,7 +287,8 @@ Playback of the container's default sink in the browser tab
   - log: 2026-12-06T13:16:43Z @kj fix workflow wf_5dc2aff3-366: exact _send admission bound plus 250 ms prebuffer; verifier ACCEPT; gates green; review round 1 SHIP, six MINOR findings settled or refuted, one documentation deferral applied to ACC-SPEAK-33
   - log: 2026-12-06T13:16:43Z @kj closed: fixed: exact _send admission bound (a chunk that would pass 96000 bytes is dropped) plus a 250 ms worklet prebuffer; the 500 ms ring cap stayed by design; the stall trigger remains open and out of scope, documented on the bar
   - log: 2026-12-07T13:14:44Z @kj regressed as DEF-SPEAK-31-CRACKLE-1
-- [ ] `DEF-SPEAK-31-CRACKLE-1` **Lab playback crackles while the same WAV is clean offline** - MAJOR; `grimaldus-status-slow09.wav` crackles and interrupts in the lab player; the same WAV files downloaded and played on the local computer are clean. The speaker websocket silently drops data when the unsent backlog passes 96000 bytes, 0.5 s at 48 kHz stereo s16le; that path is the first suspect. `routes.py`, `speaker.py`
+- [x] `DEF-SPEAK-31-CRACKLE-1` **Lab playback crackles while the same WAV is clean offline** - MAJOR; `grimaldus-status-slow09.wav` crackles and interrupts in the lab player; the same WAV files downloaded and played on the local computer are clean. The speaker websocket silently drops data when the unsent backlog passes 96000 bytes, 0.5 s at 48 kHz stereo s16le; that path is the first suspect. `routes.py`, `speaker.py`
+  - evidence: owner listening check clean after the flock fix in bd24941; private two-reader repro showed no shared FIFO reads; Galata 50 passed; commit ee33b3c
   - root-cause: 2026-12-07T17:32:02Z @kj a second jupyter server reads speaker.fifo: every /opt/conda server loads the server half (config.d) with the live default sink and starts a SpeakerReader at load (`__init__.py:89-91`); the pipe gives each write to one reader, so the lab gets about 71% of the audio with about 80 splices per 12 s
   - repro: play a WAV with jupyterlab_audio player play --now in the lab tab; playback crackles, drops out and runs faster than the file
   - log: 2026-12-07T13:14:44Z @kj regression of DEF-SPEAK-31-CRACKLE: regression: owner reports lab playback crackles, is interrupted and speeds up unnaturally again
@@ -265,6 +302,7 @@ Playback of the container's default sink in the browser tab
   - log: 2026-12-07T15:03:22Z @kj wf_7aa6820f-f0c CONFIRMED, verifier ACCEPT: real SpeakerReader in two processes, first reader 69.9-77.0% over 5 runs, one reader byte-exact; play 2 of 2026-12-07 had the vscode-icons Galata server reading from 2.8 s in; the four complained plays of 2026-12-06 12:42-12:50 were inside the vault Galata server; play 1 had no second reader; 48 of 51 sibling Galata configs load it; reason: records the reproduction, the timeline and the exposure count
   - log: 2026-12-07T15:16:58Z @kj owner listened to tmp/workflows/speaker-crackle-2/second-reader/: one-reader.wav clean, two-readers.wav crackles as in the lab
   - log: 2026-12-07T17:32:02Z @kj root-cause updated "2026-12-07T15:03:22Z @kj a second jupyter server reads speaker.fifo: every /opt/conda server loads the server half (config.d) with the live default sink and starts a SpeakerReader at load (**init**.py:89-91); the pipe gives each write to one reader, so the lab gets about 71% of the audio with about 80 splices per 12 s" -> "a second jupyter server reads speaker.fifo: every /opt/conda server loads the server half (config.d) with the live default sink and starts a SpeakerReader at load (`__init__.py:89-91`); the pipe gives each write to one reader, so the lab gets about 71% of the audio with about 80 splices per 12 s"
+  - log: 2026-12-08T11:27:29Z @kj closed
 
 ## Mic capture (frontend) `MIC`
 

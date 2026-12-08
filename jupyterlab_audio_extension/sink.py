@@ -49,6 +49,12 @@ def _retry_wait(stop):
     return stop.wait(LOCK_RETRY_S)
 
 
+def _poll_wait(stop):
+    """Wait one interval before retrying an absent FIFO or reader; tests replace it with a
+    ticker, so a test can prove the queued frames were dropped without waiting on time."""
+    return stop.wait(0.2)
+
+
 class FifoSink:
     """Owns a FIFO and writes PCM frames to it from a background thread."""
 
@@ -57,6 +63,8 @@ class FifoSink:
         self._log = log
         self._queue: queue.Queue = queue.Queue(maxsize=max_queued)
         self._stop = threading.Event()
+        # Per-instance, so a test's ticker reaches this sink and no leftover server thread.
+        self._poll_wait = _poll_wait
         self._thread = None
         self._enabled = False
         self._lock_fd = None
@@ -210,7 +218,7 @@ class FifoSink:
                     # No reader: frames queued now would reach the next reader as old audio.
                     while not self._queue.empty():
                         self._queue.get_nowait()
-                    self._stop.wait(0.2)
+                    self._poll_wait(self._stop)
                     continue
                 self._log.warning("audio-capture: cannot open sink %s: %s", self._path, exc)
                 self._stop.wait(0.5)

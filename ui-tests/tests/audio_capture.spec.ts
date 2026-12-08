@@ -106,11 +106,7 @@ interface ISample {
 class FifoReader {
   static async start(): Promise<FifoReader> {
     const reader = new FifoReader();
-    await expect
-      .poll(() => fs.existsSync(SINK) && fs.statSync(SINK).isFIFO(), {
-        timeout: 10000
-      })
-      .toBe(true);
+    await reader._ready;
     return reader;
   }
 
@@ -119,22 +115,32 @@ class FifoReader {
       path.join(__dirname, 'fifo_reader.py'),
       SINK
     ]);
-    this._child.on('error', e => (this._error = `spawn failed: ${e}`));
-    let pending = '';
-    this._child.stdout!.on('data', chunk => {
-      pending += chunk;
-      const lines = pending.split('\n');
-      pending = lines.pop() as string;
-      for (const line of lines) {
-        this._last = JSON.parse(line);
-      }
+    this._ready = new Promise<void>((resolve, reject) => {
+      this._child.on('error', e => reject(new Error(`spawn failed: ${e}`)));
+      this._child.on('close', () =>
+        reject(new Error('fifo_reader.py exited before ready'))
+      );
+      let pending = '';
+      this._child.stdout!.on('data', chunk => {
+        pending += chunk;
+        const lines = pending.split('\n');
+        pending = lines.pop() as string;
+        for (const line of lines) {
+          if (line === 'ready') {
+            resolve();
+          } else {
+            this._last = JSON.parse(line);
+            if (this._bytesWaiter && this._last.bytes > this._bytesTarget) {
+              this._bytesWaiter();
+              this._bytesWaiter = null;
+            }
+          }
+        }
+      });
     });
   }
 
   last(): ISample {
-    if (this._error) {
-      throw new Error(this._error);
-    }
     return this._last;
   }
 
@@ -164,10 +170,13 @@ class FifoReader {
       .toBe(true);
   }
 
+  /** Resolves on the sample line that reports more than n bytes. */
   async waitForBytes(n: number): Promise<void> {
-    await expect
-      .poll(() => this.last().bytes, { timeout: 10000 })
-      .toBeGreaterThan(n);
+    if (this.last().bytes > n) {
+      return;
+    }
+    this._bytesTarget = n;
+    await new Promise<void>(resolve => (this._bytesWaiter = resolve));
   }
 
   async stop(): Promise<void> {
@@ -177,7 +186,9 @@ class FifoReader {
   }
 
   private _child: ChildProcess;
-  private _error = '';
+  private _ready: Promise<void>;
+  private _bytesWaiter: (() => void) | null = null;
+  private _bytesTarget = 0;
   private _last: ISample = { t: 0, bytes: 0, peak: 0 };
 }
 
@@ -459,7 +470,14 @@ test.describe('audio capture', () => {
  */
 function tapSpeaker(marker: string): void {
   const w = window as any;
-  const spk: any = { sockets: [], closes: [], bytes: 0 };
+  const spk: any = {
+    sockets: [],
+    closes: [],
+    bytes: 0,
+    playing: false,
+    waiters: [],
+    bytesWaiters: []
+  };
   w.__spk = spk;
   const NativeNode = window.AudioWorkletNode;
   w.AudioWorkletNode = class extends NativeNode {
@@ -472,6 +490,15 @@ function tapSpeaker(marker: string): void {
       if (name === 'voice-speaker-processor') {
         spk.ctx = ctx;
         spk.analyser = new AnalyserNode(ctx, { fftSize: 2048 });
+        // The worklet's own report names the playback event; the analyser only measures.
+        this.port.addEventListener('message', (ev: MessageEvent) => {
+          spk.playing = !!ev.data && ev.data.playing === true;
+          if (spk.playing) {
+            for (const resolve of spk.waiters.splice(0)) {
+              resolve();
+            }
+          }
+        });
       }
     }
   };
@@ -492,10 +519,12 @@ function tapSpeaker(marker: string): void {
       spk.sockets.push(this);
       this.addEventListener('open', () => console.log(marker));
       // Added before the extension's onmessage, which transfers the buffer to the worklet.
-      this.addEventListener(
-        'message',
-        (ev: MessageEvent) => (spk.bytes += ev.data.byteLength)
-      );
+      this.addEventListener('message', (ev: MessageEvent) => {
+        spk.bytes += ev.data.byteLength;
+        for (const resolve of spk.bytesWaiters.splice(0)) {
+          resolve();
+        }
+      });
       this.addEventListener('close', (ev: CloseEvent) =>
         spk.closes.push(ev.code)
       );
@@ -531,23 +560,37 @@ async function speaker(page: Page): Promise<ISpeaker> {
   return page.evaluate(readSpeaker);
 }
 
+/** Runs in the page: resolves when the speaker socket delivers its first bytes. */
+function awaitSpeakerBytes(): Promise<void> {
+  const spk = (window as any).__spk;
+  return spk.bytes > 0
+    ? Promise.resolve()
+    : new Promise(resolve => spk.bytesWaiters.push(resolve));
+}
+
+/** Runs in the page: resolves when the speaker worklet reports that it is playing. */
+function awaitSpeakerPlaying(): Promise<void> {
+  const spk = (window as any).__spk;
+  return spk.playing
+    ? Promise.resolve()
+    : new Promise(resolve => spk.waiters.push(resolve));
+}
+
 /**
  * Waits until the tab plays the tone, reading the output through a CDP evaluate without
  * userGesture, so the tab gets no user activation from the test.
  */
 async function waitForPlayingWithoutGesture(tab: Page): Promise<void> {
   const cdp = await tab.context().newCDPSession(tab);
-  // 'playing', else the state, so a failure shows whether the browser kept it suspended.
-  const output = async (): Promise<string> => {
-    const { result } = await cdp.send('Runtime.evaluate', {
-      expression: `(${readSpeaker})()`,
+  try {
+    await cdp.send('Runtime.evaluate', {
+      expression: `(${awaitSpeakerPlaying})()`,
+      awaitPromise: true,
       returnByValue: true
     });
-    const { state, peak, bytes } = result.value as ISpeaker;
-    return peak > PLAYING ? 'playing' : `${state}, peak ${peak}, ${bytes} B`;
-  };
-  await expect.poll(output, { timeout: 10000 }).toBe('playing');
-  await cdp.detach();
+  } finally {
+    await cdp.detach();
+  }
 }
 
 /**
@@ -571,21 +614,14 @@ async function openSpeakerTab(
 }
 
 async function waitForPlaying(page: Page): Promise<void> {
-  await expect
-    .poll(async () => (await speaker(page)).peak, { timeout: 10000 })
-    .toBeGreaterThan(PLAYING);
+  await page.evaluate(awaitSpeakerPlaying);
 }
 
 /** The speaker FIFO's writer, standing in for PulseAudio's module-pipe-sink. */
 class SpeakerWriter {
   static async start(): Promise<SpeakerWriter> {
     const writer = new SpeakerWriter();
-    await expect
-      .poll(
-        () => fs.existsSync(SPEAKER_FIFO) && fs.statSync(SPEAKER_FIFO).isFIFO(),
-        { timeout: 10000 }
-      )
-      .toBe(true);
+    await writer._ready;
     return writer;
   }
 
@@ -595,7 +631,19 @@ class SpeakerWriter {
       SPEAKER_FIFO,
       String(TONE_AMPLITUDE)
     ]);
-    this._child.on('error', () => undefined); // start() then times out on the FIFO
+    this._ready = new Promise<void>((resolve, reject) => {
+      this._child.on('error', e => reject(new Error(`spawn failed: ${e}`)));
+      this._child.on('close', () =>
+        reject(new Error('speaker_writer.py exited before ready'))
+      );
+      let pending = '';
+      this._child.stdout!.on('data', chunk => {
+        pending += chunk;
+        if (pending.includes('ready\n')) {
+          resolve();
+        }
+      });
+    });
   }
 
   async stop(): Promise<void> {
@@ -605,6 +653,7 @@ class SpeakerWriter {
   }
 
   private _child: ChildProcess;
+  private _ready: Promise<void>;
 }
 
 test.describe('speaker', () => {
@@ -626,10 +675,26 @@ test.describe('speaker', () => {
     baseURL
   }) => {
     const tab = await openSpeakerTab(page.context(), `${baseURL}/lab`);
-    await tab.waitForTimeout(1000);
-    const before = await speaker(tab);
-    expect(before.bytes).toBeGreaterThan(0); // the audio reaches the tab,
-    expect(before.state).toBe('suspended'); // but the browser holds the context
+    // Read through CDP without a user gesture: page.evaluate would grant activation and
+    // let the browser resume the context. The bytes' arrival is the event, not a timeout.
+    const cdp = await tab.context().newCDPSession(tab);
+    try {
+      const read = async (): Promise<ISpeaker> => {
+        const { result } = await cdp.send('Runtime.evaluate', {
+          expression: `(${readSpeaker})()`,
+          returnByValue: true
+        });
+        return result.value as ISpeaker;
+      };
+      await cdp.send('Runtime.evaluate', {
+        expression: `(${awaitSpeakerBytes})()`,
+        awaitPromise: true,
+        returnByValue: true
+      });
+      expect((await read()).state).toBe('suspended'); // the browser holds the context
+    } finally {
+      await cdp.detach();
+    }
 
     await tab.locator(LOGO).click();
     await waitForPlaying(tab);

@@ -190,7 +190,13 @@ def test_round_trip_fifo_to_recorder(pulse_server, sink, tmp_path):
             text=True,
         )
         try:
-            time.sleep(0.3)
+            # rec prints its input banner once it has attached to the source; a tone
+            # written before that attaches is lost. Read the line, never sleep on it.
+            while True:
+                line = proc.stderr.readline()
+                if not line or "Input File" in line:
+                    break
+            assert "Input File" in line and "pulseaudio" in line, line
             _write_tone(fifo)
             _, err = proc.communicate(timeout=10)
             assert proc.returncode == 0, err

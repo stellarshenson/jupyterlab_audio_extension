@@ -30,8 +30,22 @@ jest.mock('../status', () => ({
 
 class FakeTrack {
   stopped = false;
+  readyState = 'live';
+  private _ended: Array<() => void> = [];
+  addEventListener(type: string, listener: () => void): void {
+    if (type === 'ended') {
+      this._ended.push(listener);
+    }
+  }
   stop(): void {
-    this.stopped = true;
+    this.stopped = true; // track.stop() does not fire 'ended', as in the browser
+  }
+  /** test helper: the track ends, as on a revoked permission or an unplugged device */
+  end(): void {
+    this.readyState = 'ended';
+    for (const listener of this._ended) {
+      listener();
+    }
   }
 }
 
@@ -209,6 +223,22 @@ describe('AudioCapture', () => {
     expect(vc.state).toBe('idle');
     expect(vc.enabled).toBe(false);
 
+    vc.dispose();
+  });
+
+  it('stops capture and shows an error when the microphone track ends', async () => {
+    const vc = new AudioCapture(SETTINGS);
+    await vc.enable();
+    FakeWebSocket.last._open();
+    const track = stream.getTracks()[0];
+
+    track.end(); // permission revoked or the device unplugged
+
+    expect(vc.state).toBe('error');
+    expect(vc.message).toBe('Microphone disconnected or permission revoked.');
+    expect(vc.enabled).toBe(false);
+    expect(track.stopped).toBe(true);
+    expect(FakeWebSocket.last.readyState).toBe(FakeWebSocket.CLOSED);
     vc.dispose();
   });
 

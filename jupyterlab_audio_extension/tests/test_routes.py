@@ -3,6 +3,7 @@ import copy
 import json
 import math
 import os
+import queue
 import signal
 import stat
 import struct
@@ -12,6 +13,7 @@ import threading
 import time
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import tornado.httpclient
@@ -41,7 +43,8 @@ async def test_pcm_written_verbatim(jp_ws_fetch, voice_sink_path):
     # attach as reader before streaming so the writer thread can open the pipe.
     os.mkfifo(voice_sink_path)
     assert stat.S_ISFIFO(os.stat(voice_sink_path).st_mode)
-    rfd = os.open(voice_sink_path, os.O_RDONLY | os.O_NONBLOCK)
+    rfd = os.open(voice_sink_path, os.O_RDWR | os.O_NONBLOCK)
+    os.set_blocking(rfd, True)
     try:
         ws = await jp_ws_fetch(
             "jupyterlab-audio-extension", "stream"
@@ -49,15 +52,7 @@ async def test_pcm_written_verbatim(jp_ws_fetch, voice_sink_path):
         payload = bytes(range(256)) + bytes(range(256))  # 512 bytes of known PCM
         await ws.write_message(payload, binary=True)
 
-        received = b""
-        for _ in range(60):
-            await asyncio.sleep(0.05)
-            try:
-                received += os.read(rfd, 4096)
-            except BlockingIOError:
-                pass
-            if len(received) >= len(payload):
-                break
+        received = await _read_exact(rfd, len(payload))
         ws.close()
 
         # C2: bytes written to the FIFO equal bytes received over the connection.
@@ -70,7 +65,8 @@ async def test_multiframe_round_trip_in_order(jp_ws_fetch, voice_sink_path):
     # C2: many binary frames pushed from the browser end arrive at the FIFO end byte-for-byte
     # and in order. Each 640-byte frame carries a distinct marker so reordering is detectable.
     os.mkfifo(voice_sink_path)  # reader owns FIFO creation
-    rfd = os.open(voice_sink_path, os.O_RDONLY | os.O_NONBLOCK)
+    rfd = os.open(voice_sink_path, os.O_RDWR | os.O_NONBLOCK)
+    os.set_blocking(rfd, True)
     try:
         ws = await jp_ws_fetch("jupyterlab-audio-extension", "stream")
         frames = [bytes([i]) * 640 for i in range(20)]  # 20 frames, 12800 bytes total
@@ -80,7 +76,7 @@ async def test_multiframe_round_trip_in_order(jp_ws_fetch, voice_sink_path):
         for burst in (frames[:10], frames[10:]):
             for frame in burst:
                 await ws.write_message(frame, binary=True)
-            received += await _read_at_least(rfd, 640 * len(burst))
+            received += await _read_exact(rfd, 640 * len(burst))
         ws.close()
 
         assert received == b"".join(frames)  # exact bytes, exact order
@@ -115,18 +111,20 @@ def test_endpoint_requires_authentication():
     )
 
 
-async def _read_at_least(rfd, n, attempts=80):
-    """Read from a non-blocking FIFO until at least n bytes arrived or the attempts run out."""
+def _read_blocking(rfd, n):
+    """Read exactly n bytes from a blocking FIFO; each read returns on the data's arrival."""
     received = b""
-    for _ in range(attempts):
-        await asyncio.sleep(0.05)
-        try:
-            received += os.read(rfd, 65536)
-        except BlockingIOError:
-            pass
-        if len(received) >= n:
-            break
+    while len(received) < n:
+        chunk = os.read(rfd, n - len(received))
+        if not chunk:
+            raise AssertionError(f"the FIFO closed after {len(received)} of {n} bytes")
+        received += chunk
     return received
+
+
+async def _read_exact(rfd, n):
+    """Read exactly n bytes off the event loop, so the server keeps writing."""
+    return await asyncio.get_running_loop().run_in_executor(None, _read_blocking, rfd, n)
 
 
 async def test_wrong_token_is_refused(jp_ws_fetch):
@@ -167,43 +165,82 @@ async def test_new_reader_gets_audio_after_the_old_one_left(jp_ws_fetch, voice_s
     # gets live audio again - the writer thread must survive the broken pipe.
     os.mkfifo(voice_sink_path)
     frame = b"\x01\x02" * 320
-    rfd = os.open(voice_sink_path, os.O_RDONLY | os.O_NONBLOCK)
+    rfd = os.open(voice_sink_path, os.O_RDWR | os.O_NONBLOCK)
+    os.set_blocking(rfd, True)
     ws = await jp_ws_fetch("jupyterlab-audio-extension", "stream")
     await ws.write_message(frame, binary=True)
-    assert len(await _read_at_least(rfd, len(frame))) >= len(frame)
+    assert await _read_exact(rfd, len(frame)) == frame
     os.close(rfd)  # the reader goes away; the next write hits a broken pipe
 
     for _ in range(5):
         await ws.write_message(frame, binary=True)
         await asyncio.sleep(0.05)
 
-    rfd = os.open(voice_sink_path, os.O_RDONLY | os.O_NONBLOCK)  # a new reader
+    rfd = os.open(voice_sink_path, os.O_RDWR | os.O_NONBLOCK)  # a new reader
+    os.set_blocking(rfd, True)
     try:
         for _ in range(5):
             await ws.write_message(frame, binary=True)
-        assert len(await _read_at_least(rfd, len(frame))) >= len(frame)
+        assert await _read_exact(rfd, len(frame)) == frame
     finally:
         ws.close()
         os.close(rfd)
 
 
-async def test_reader_never_gets_audio_from_before_it_attached(jp_ws_fetch, voice_sink_path):
+@pytest.fixture
+def sink_poll(jp_serverapp, monkeypatch):
+    """Drive this server's sink FIFO-open wait without real time: each wait reports itself
+    and blocks until the test ticks it, so a drain of the queued frames is a known event.
+    The ticker is per-sink, so no leftover server thread can take a tick."""
+    polls, ticks = queue.Queue(), queue.Queue()
+    sink = jp_serverapp.web_app.settings["audio_capture_sink"]
+
+    def wait(current):
+        polls.put(None)
+        ticks.get()
+        return current.is_set()
+
+    monkeypatch.setattr(sink, "_poll_wait", wait)
+    try:
+        yield SimpleNamespace(polls=polls, ticks=ticks)
+    finally:
+        sink._stop.set()  # release the writer from the ticker before the patch is undone
+        ticks.put(None)
+
+
+async def test_reader_never_gets_audio_from_before_it_attached(
+    sink_poll, jp_serverapp, jp_ws_fetch, voice_sink_path
+):
     # A reader that attaches later gets live audio only, never frames that arrived while no
     # reader existed (PulseAudio stopped, or the FIFO not yet created).
     ws = await jp_ws_fetch("jupyterlab-audio-extension", "stream")
+    sink = jp_serverapp.web_app.settings["audio_capture_sink"]
     for _ in range(5):
-        await ws.write_message(b"\xaa" * 640, binary=True)
-    await asyncio.sleep(0.6)
+        sink.write(b"\xaa" * 640)
+
+    # Two ticks past the clear make the writer attempt an open and drain the queue once
+    # after the frames were queued; each poll event is emitted after that drain.
+    while not sink_poll.polls.empty():
+        sink_poll.polls.get()
+    sink_poll.ticks.put(None)
+    sink_poll.ticks.put(None)
+    sink_poll.polls.get()
+    sink_poll.polls.get()
 
     os.mkfifo(voice_sink_path)
-    rfd = os.open(voice_sink_path, os.O_RDONLY | os.O_NONBLOCK)
+    rfd = os.open(voice_sink_path, os.O_RDWR | os.O_NONBLOCK)
+    os.set_blocking(rfd, True)
     try:
         for _ in range(5):
             await ws.write_message(b"\x01" * 640, binary=True)
-        received = await _read_at_least(rfd, 640)
+        sink_poll.ticks.put(None)  # let the writer see the reader and open the FIFO
+        received = await _read_exact(rfd, 640)
         assert received and b"\xaa" not in received
     finally:
         ws.close()
+        # The close handshake's end is the server's on_close, which clears _active; wait
+        # for it, so a later soft reload never closes a handler from this test's loop.
+        await ws.read_message()
         os.close(rfd)
 
 
@@ -441,11 +478,24 @@ async def test_speaker_pcm_arrives_verbatim_in_whole_frames(jp_ws_fetch, speaker
         os.close(wfd)
 
 
-async def test_speaker_audio_from_before_a_tab_connected_is_discarded(jp_ws_fetch, speaker_path):
+async def test_speaker_audio_from_before_a_tab_connected_is_discarded(
+    jp_serverapp, jp_ws_fetch, speaker_path
+):
     wfd = _pipe_sink(speaker_path)
+    reader = jp_serverapp.web_app.settings["audio_capture_speaker"]
+    read = threading.Event()
+    chunks = []
+
+    def listener(data):
+        chunks.append(data)
+        if sum(map(len, chunks)) >= 4000:
+            read.set()  # the reader consumed the pre-connect bytes
+
+    reader.listener = listener
     try:
         os.write(wfd, b"\xaa" * 4000)
-        await asyncio.sleep(0.6)  # the reader opens the FIFO within 0.2 s
+        assert read.wait(5)
+        reader.listener = None
         ws = await jp_ws_fetch("jupyterlab-audio-extension", "speaker")
         os.write(wfd, b"\x01" * 4000)
         received = b"".join(await _receive(ws, 4000))
@@ -453,6 +503,7 @@ async def test_speaker_audio_from_before_a_tab_connected_is_discarded(jp_ws_fetc
 
         assert received == b"\x01" * 4000
     finally:
+        reader.listener = None
         os.close(wfd)
 
 
@@ -1539,12 +1590,14 @@ async def test_a_second_load_stops_the_previous_players_paplay(
     _tone_wav(root / "reload-tone.wav")
     await _player(jp_fetch, {"action": "play", "path": "reload-tone.wav"})
     assert _player_pids(root)
+    previous = jp_serverapp.web_app.settings["audio_capture_player"]
 
     await soft_reload()
 
-    deadline = time.monotonic() + 5
-    while _player_pids(root) and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
+    # The reload closed the old player; each monitor thread ends on its process's exit.
+    for record in previous._records:
+        if record.thread is not None:
+            record.thread.join()
     assert _player_pids(root) == []
 
 
@@ -1611,13 +1664,14 @@ async def test_a_second_load_replaces_the_sink_and_the_speaker_reader(
     assert not first_sink._thread.is_alive() and not first_reader._thread.is_alive()
     assert [_alive(name) for name in names] == counts  # one of each stopped, one started
     os.mkfifo(voice_sink_path)
-    rfd = os.open(voice_sink_path, os.O_RDONLY | os.O_NONBLOCK)
+    rfd = os.open(voice_sink_path, os.O_RDWR | os.O_NONBLOCK)
+    os.set_blocking(rfd, True)
     wfd = _pipe_sink(speaker_path)
     try:
         stream = await jp_ws_fetch("jupyterlab-audio-extension", "stream")
         speaker = await jp_ws_fetch("jupyterlab-audio-extension", "speaker")
         await stream.write_message(b"\x01\x02" * 320, binary=True)
-        assert await _read_at_least(rfd, 640) == b"\x01\x02" * 320
+        assert await _read_exact(rfd, 640) == b"\x01\x02" * 320
         os.write(wfd, b"\x03" * 400)
         assert b"".join(await _receive(speaker, 400)) == b"\x03" * 400
         stream.close()
@@ -1859,13 +1913,14 @@ async def test_unload_stops_both_threads_and_releases_connections_and_fifos(
     settings = jp_serverapp.web_app.settings
     sink, reader = settings["audio_capture_sink"], settings["audio_capture_speaker"]
     os.mkfifo(voice_sink_path)
-    rfd = os.open(voice_sink_path, os.O_RDONLY | os.O_NONBLOCK)
+    rfd = os.open(voice_sink_path, os.O_RDWR | os.O_NONBLOCK)
+    os.set_blocking(rfd, True)
     wfd = _pipe_sink(speaker_path)
     try:
         stream = await jp_ws_fetch("jupyterlab-audio-extension", "stream")
         speaker = await jp_ws_fetch("jupyterlab-audio-extension", "speaker")
         await stream.write_message(b"\x01" * 640, binary=True)
-        assert len(await _read_at_least(rfd, 640)) == 640
+        assert len(await _read_exact(rfd, 640)) == 640
         os.write(wfd, b"\x02" * 400)
         assert b"".join(await _receive(speaker, 400)) == b"\x02" * 400
         # The writer and the reader thread each hold their FIFO open now.

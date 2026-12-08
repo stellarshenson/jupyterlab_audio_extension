@@ -519,6 +519,7 @@ What an AI assistant in the lab reads to play sound in the browser and run the C
   - test-tags: UNIT, FUNCTIONAL
   - log: 2026-12-07T14:40:42Z @kj added
   - log: 2026-12-07T14:40:46Z @kj state at filing: commands extension 1.1.26 schema/plugin.json defaults carry audio:enable, audio:disable and audio:player; audio:toggle is missing
+  - log: 2026-12-08T11:34:53Z @kj commands change applied and verified at 0019385+3 files: audio:toggle in the defaults, schema test asserts all four ids, make test Jest 24 and pytest 150 passed; release pending
 
 ## I. Virtual player (server) `PLAYER`
 
@@ -1269,8 +1270,9 @@ Recording from the voicein source with SoX rec while the browser capture is on o
   - log: 2026-12-02T11:40:37Z @kj closed: fixed: source-level mechanism verified live on 1.0.63
 - [x] `ACC-REC-112-SOURCE-LIFECYCLE` **The voicein source exists only while capture runs** - HIGH; voicein absent while no capture runs and present within 0.25 s after the heartbeat starts; gone within 0.7 s after the last heartbeat; exactly one loopback bound to voicein; guardian liveness reported by status and validate; playback unaffected while voicein is absent; no rec wrapper
   - evidence: guardian loaded voicein within the fresh heartbeat at 12:26:35 and unloaded it at rest; exactly one loopback; status and validate rows OK; test_source_guardian lifecycle 7 passed; Galata 30 passed 2 skipped
-  - test: pytest tests/test_source_guardian.py lifecycle cases and test_cli.py guardian tests
+  - test: pytest tests/test_source_guardian.py: test_deleting_the_heartbeat_unloads_voicein and test_stale_heartbeat_unloads_voicein assert the load and unload on one guardian tick; test_cli.py guardian tests
   - test-tags: INTEGRATION, FUNCTIONAL
   - mechanism: 2026-12-02T01:21:43Z @kj the CLI source guardian loads module-pipe-source voicein while the capture heartbeat is fresh and unloads it when stale; the client.conf pin makes readers name voicein
   - log: 2026-12-02T01:21:43Z @kj added; reason: the lifecycle is the measured mechanism behind ACC-REC-111
   - log: 2026-12-02T11:40:37Z @kj closed: fixed: lifecycle verified live on 1.0.63
+  - log: 2026-12-08T14:43:33Z @kj edited test "pytest tests/test_source_guardian.py lifecycle cases and test_cli.py guardian tests" -> "pytest tests/test_source_guardian.py: test_deleting_the_heartbeat_unloads_voicein and test_stale_heartbeat_unloads_voicein assert the load and unload on one guardian tick; test_cli.py guardian tests"

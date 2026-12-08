@@ -367,7 +367,7 @@ def _start_guardian(sink: str) -> bool:
                 ],
                 env=_pulse_env(),
                 stdin=subprocess.DEVNULL,
-                stdout=log,
+                stdout=subprocess.DEVNULL,
                 stderr=log,
                 start_new_session=True,
             )
@@ -512,6 +512,7 @@ def cmd_guardian(args) -> int:
     lock.write(str(os.getpid()))
     lock.flush()
     _guardian_log(sink, "guardian started")
+    print("guardian started", flush=True)  # the ready line a test reads, never a timer
     while True:
         _guardian_tick(sink)
         time.sleep(GUARDIAN_POLL_S)
@@ -707,30 +708,51 @@ def _component_checks(sink: str, *, pin_server: bool = False) -> list:
 
     # The source is only functionally connected when its backing FIFO is a real FIFO; a
     # loaded module against a missing or non-FIFO path must never read green. While no
-    # capture runs, the absence of the source and its FIFO is the correct state.
+    # capture runs, the source must be absent and an absent FIFO is the correct state; a
+    # FIFO left by a killed daemon is tolerated, a non-FIFO at the path is not.
     active = _capture_active(sink)
+    fifo_exists = os.path.exists(sink)
     fifo_ok = _is_fifo(sink)
-    source_ok = (SOURCE_NAME in sources) and fifo_ok
-    if not active:
-        fifo_ok = True
-        source_ok = not source_ok
-    default_source_ok = (
-        default_source == SOURCE_NAME if active else default_source != SOURCE_NAME
-    )
+    source_loaded = SOURCE_NAME in sources
+    fifo_fix = "created by module-pipe-source while capture runs: jupyterlab_audio start -d"
+    if active:
+        source_ok = source_loaded and fifo_ok
+        default_source_ok = default_source == SOURCE_NAME
+        fifo_label = f"FIFO {sink}"
+        source_label = f"source '{SOURCE_NAME}' connected"
+        default_source_label = f"default source is '{SOURCE_NAME}'"
+    else:
+        fifo_ok = (not fifo_exists) or fifo_ok
+        source_ok = not source_loaded
+        default_source_ok = default_source != SOURCE_NAME
+        if fifo_exists and not fifo_ok:
+            fifo_label = f"FIFO {sink} exists and is not a FIFO"
+            fifo_fix = f"remove the file at {sink}; module-pipe-source cannot replace it"
+        elif fifo_exists:
+            fifo_label = f"FIFO {sink}"
+        else:
+            fifo_label = f"FIFO {sink} not present (capture off)"
+        source_label = (
+            f"source '{SOURCE_NAME}' connected"
+            if source_loaded
+            else f"source '{SOURCE_NAME}' absent (no capture runs)"
+        )
+        default_source_label = (
+            f"default source is '{default_source or 'unknown'}' (capture off)"
+        )
     speaker_ok = _is_fifo(speaker)
 
     return [
         (f"runtime dir {sink_dir}", os.path.isdir(sink_dir),
          f"sudo install -d -m 0755 -o $(id -un) -g $(id -gn) {sink_dir}"),
-        (f"FIFO {sink}", fifo_ok,
-         "created by module-pipe-source while capture runs: jupyterlab_audio start -d"),
+        (fifo_label, fifo_ok, fifo_fix),
         ("PulseAudio daemon reachable", rc_info == 0,
          "jupyterlab_audio start"),
         ("source guardian running", _guardian_running(sink),
          "jupyterlab_audio start -d"),
-        (f"source '{SOURCE_NAME}' connected", source_ok,
+        (source_label, source_ok,
          "jupyterlab_audio start -d  (the guardian loads it while capture runs)"),
-        (f"default source is '{SOURCE_NAME}'", default_source_ok,
+        (default_source_label, default_source_ok,
          "jupyterlab_audio start -d  (the guardian sets it while capture runs)"),
         (f"speaker FIFO {speaker}", speaker_ok,
          "created by module-pipe-sink: jupyterlab_audio start"),
