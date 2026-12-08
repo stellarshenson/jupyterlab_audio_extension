@@ -1,5 +1,5 @@
 """The speaker reader: one server process reads the speaker FIFO (ACC-SPEAK-138-ONE-READER)
-and the reader hop of the player debug report (ACC-PLAYER-135-DEBUG).
+and the reader hop of the player debug report (ACC-PLAYER-135-DEBUG, ACC-PLAYER-139-SILENCE).
 
 Child processes run the SpeakerReader of this tree: `python -c` with the repository root as
 the working directory imports it, not an installed copy.
@@ -17,6 +17,7 @@ from jupyterlab_audio_extension.speaker import (
     SPEAKER_LOCK_NAME,
     SpeakerReader,
 )
+from jupyterlab_audio_extension.tests.test_player import Clock
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 CHUNK = 4092  # under PIPE_BUF and a whole number of frames: one write is one read
@@ -192,7 +193,10 @@ def test_the_reader_reports_its_byte_rate_and_longest_gap_since_the_mark(tmp_pat
     path = str(tmp_path / SPEAKER_FIFO_NAME)
     wfd = _pipe_sink(path)
     chunks = queue.Queue()
-    reader = SpeakerReader(path, Log(), clock=iter([0.0, 0.1, 0.2, 0.75]).__next__)
+    # mark() reads the clock once, then each read reads it
+    reader = SpeakerReader(
+        path, Log(), clock=iter([-1.0, 0.0, 0.1, 0.2, 0.75, 2.0]).__next__
+    )
     reader.listener = chunks.put
     try:
         reader.start()
@@ -210,10 +214,25 @@ def test_the_reader_reports_its_byte_rate_and_longest_gap_since_the_mark(tmp_pat
             "bytes": 3 * CHUNK,
             "rate": round(3 * CHUNK / 0.75),
             "longest_gap_ms": 550,
+            "no_reads_s": None,
+            "silent_s": 1.25,
         }
     finally:
         reader.close()
         os.close(wfd)
+
+
+def test_the_reader_reports_how_long_no_read_came_since_the_mark(tmp_path):
+    # ACC-PLAYER-139: with no read since the last play or resume, the report says how long.
+    clock = Clock()
+    reader = SpeakerReader(str(tmp_path / SPEAKER_FIFO_NAME), Log(), clock=clock)
+    assert reader.debug()["no_reads_s"] is None  # no mark yet
+
+    reader.mark()
+    clock.advance(1.5)
+    debug = reader.debug()
+    assert debug["no_reads_s"] == 1.5
+    assert debug["window_s"] is None
 
 
 def test_the_reader_samples_each_seconds_bytes_and_longest_stretch_without_a_read(tmp_path):

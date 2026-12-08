@@ -15,13 +15,20 @@ crashing or blocking the Jupyter server: frames that arrive while no reader is a
 discarded, so a reader that attaches later gets live audio only. Frames wait in a bounded
 queue whose oldest entries are dropped once the bound is reached. A dedicated writer thread
 owns the FIFO file descriptor, so the server's IOLoop is never blocked on a pipe write.
+
+Two writers would interleave their frames in the FIFO, so only one server process writes
+it: the sink holds an exclusive lock on ``.capture.lock`` beside the FIFO, and a server that
+finds the lock taken never opens the FIFO and tries the lock again every 0.5 s.
 """
 
 import errno
+import fcntl
 import os
 import queue
 import stat
 import threading
+
+from .speaker import LOCK_RETRY_S
 
 # Bound on the in-memory frame buffer. At 16 kHz mono s16le with ~20 ms frames (640 bytes),
 # 256 frames is roughly five seconds of audio - enough to bridge a slow reader, small
@@ -32,6 +39,14 @@ DEFAULT_MAX_QUEUED_FRAMES = 256
 # frames arrive, read by the CLI source guardian to load and unload voicein; it holds a
 # timestamp, never audio (C5).
 CAPTURE_MARKER_NAME = ".capturing"
+
+# Lock file beside the sink FIFO; the server process holding it is the one writer.
+CAPTURE_LOCK_NAME = ".capture.lock"
+
+
+def _retry_wait(stop):
+    """Wait one lock retry interval; True once stop is set. Tests replace it with a ticker."""
+    return stop.wait(LOCK_RETRY_S)
 
 
 class FifoSink:
@@ -44,6 +59,11 @@ class FifoSink:
         self._stop = threading.Event()
         self._thread = None
         self._enabled = False
+        self._lock_fd = None
+        # Set once this sink holds the capture lock.
+        self.locked = threading.Event()
+        # Pid in the lock file when another process holds the lock.
+        self.holder = None
 
     @property
     def path(self):
@@ -54,7 +74,8 @@ class FifoSink:
         return self._enabled
 
     def start(self):
-        """Validate the sink path and launch the writer thread.
+        """Validate the sink path, take the capture lock when it is free, and launch the
+        writer thread.
 
         The FIFO is created by the PulseAudio reader, not here. Returns True when the sink
         is live, False when the configured path already exists as something other than a
@@ -65,6 +86,7 @@ class FifoSink:
         except OSError as exc:
             self._log.error("audio-capture: cannot prepare sink %s: %s", self._path, exc)
             return False
+        self._take_lock()
         self._enabled = True
         self._thread = threading.Thread(
             target=self._run, name="audio-fifo-writer", daemon=True
@@ -100,15 +122,63 @@ class FifoSink:
             self._log.debug("audio-capture: sink buffer full, dropped a frame")
 
     def close(self):
-        """Stop the writer thread and release the FIFO."""
+        """Stop the writer thread, then release the FIFO and the capture lock."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
         self._enabled = False
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)
+            self._lock_fd = None
+
+    def debug(self):
+        """The capture lock of the player debug report."""
+        held = self.locked.is_set()
+        return {
+            "lock": "held" if held else "waiting" if self.holder is None else "refused",
+            "holder": os.getpid() if held else self.holder,
+        }
+
+    def _take_lock(self):
+        """Take the capture lock without blocking."""
+        try:
+            fd = os.open(
+                os.path.join(os.path.dirname(self._path), CAPTURE_LOCK_NAME),
+                os.O_RDWR | os.O_CREAT,
+                0o600,
+            )
+        except OSError:
+            return  # the sink directory does not exist yet
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                holder = int(os.pread(fd, 16, 0))
+            except ValueError:
+                holder = 0  # the holder has not written its pid yet
+            os.close(fd)
+            if self.holder is None:
+                self._log.warning(
+                    "audio-capture: another server (pid %s) writes capture sink %s; this "
+                    "server does not write it and tries the lock every 0.5 s",
+                    holder,
+                    self._path,
+                )
+            self.holder = holder
+            return
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        self._lock_fd = fd
+        self.locked.set()
 
     # -- writer thread ----------------------------------------------------------------
 
     def _run(self):
+        # Without the lock the FIFO stays closed: another server writes it.
+        while not self.locked.is_set():
+            if _retry_wait(self._stop):
+                return
+            self._take_lock()
         while not self._stop.is_set():
             fd = self._open_fifo()
             if fd is None:

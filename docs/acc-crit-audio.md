@@ -673,6 +673,12 @@ Server-side virtual player: one command, a queue and parallel playback, in-memor
   - test-tags: UNIT
   - log: 2026-12-07T14:34:33Z @kj added
   - log: 2026-12-07T17:32:22Z @kj closed
+- [x] `ACC-PLAYER-139-SILENCE` **Debug output names a silent reader** - HIGH; the reader records the clock at every play or resume; after at least 1 s with no reads since then, status --debug and the play --debug report print reader: no reads for N s since the last play or resume, and the verdict names the reader; under 1 s it prints too short to judge; every text calling the report for the whole play says since the last play or resume
+  - evidence: `status --debug` and the play end report name a silent reader via `silent_s`; debug texts say since the last play or resume; paused player not named; review r3 SHIP; pytest 254, Galata 50 passed, 2 skipped, 0 failed
+  - test: pytest: an injected clock 1.5 s after a mark with no reads gives the no-reads line and a reader verdict, 0.5 s gives too short to judge; the help, README and audio:player texts name the window
+  - test-tags: UNIT
+  - log: 2026-12-07T20:50:38Z @kj added; reason: owner decision 2026-12-07 on the deferred review item: name the silence and keep the window since the last play or resume
+  - log: 2026-12-08T11:25:38Z @kj closed
 
 ## Playback controls (status bar) `CTRL`
 

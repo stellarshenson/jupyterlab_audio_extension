@@ -1216,7 +1216,7 @@ def _player_action(body: dict, json_output: bool) -> int:
 
 def _print_debug_play(answers) -> int:
     """Print a streamed debug play: the state line, one line per second while the file
-    plays, then the report for the whole play (ACC-PLAYER-135)."""
+    plays, then the report since the last play or resume (ACC-PLAYER-135)."""
     try:
         for index, answer in enumerate(answers):
             if not isinstance(answer, dict):
@@ -1276,12 +1276,19 @@ def _debug_lines(debug: dict) -> list:
     lines += [f"event {e['ago_s']:.2f} s ago: {e['event']}" for e in debug["events"]]
     reader = debug["reader"]
     others = ", ".join(f"{o['pid']} ({o['cmd']})" for o in reader["other_readers"]) or "none"
-    # An older server sends no window: its fields print as dashes.
+    # An older server sends no window and no capture lock: their fields print as dashes.
+    if reader.get("no_reads_s") is None:
+        window = f"window {_dash(reader.get('window_s'))} s, {_dash(reader.get('bytes'))} B read"
+    else:
+        window = f"no reads for {reader['no_reads_s']} s since the last play or resume"
     lines.append(
         f"reader: lock {reader['lock']} (pid {_dash(reader['holder'])}); "
-        f"other readers: {others}; window {_dash(reader.get('window_s'))} s, "
-        f"{_dash(reader.get('bytes'))} B read; rate {_dash(reader['rate'])} B/s of 192000; "
+        f"other readers: {others}; {window}; rate {_dash(reader['rate'])} B/s of 192000; "
         f"longest gap {_dash(reader['longest_gap_ms'])} ms"
+    )
+    capture = debug.get("capture") or {}
+    lines.append(
+        f"capture: lock {_dash(capture.get('lock'))} (pid {_dash(capture.get('holder'))})"
     )
     for index, listener in enumerate(debug["listeners"]):
         line = (
@@ -1483,14 +1490,14 @@ def main(argv=None) -> int:
         "  playing N queue M paused yes|no stopped yes|no sink ready|off|missing\n"
         "--json prints the server's state object verbatim. --debug on play prints one line\n"
         "per second while the file plays (reader bytes and rate, the longest read gap,\n"
-        "server drops, the backlog peak and tab counters), then the report for the whole\n"
-        "play when it ends; on status it prints that report since the last play or resume,\n"
-        "judging the reader rate only over at least 1 s. The command finds the server\n"
-        "from JUPYTER_SERVER_URL, else from the one running server whose root_dir is\n"
-        "JUPYTER_SERVER_ROOT, and authenticates with JUPYTERHUB_API_TOKEN, JPY_API_TOKEN,\n"
-        "JUPYTER_TOKEN or that server's record. Audibility needs a connected JupyterLab\n"
-        "tab. player stop ends playback and leaves the PulseAudio daemon; the top-level\n"
-        "stop stops the source guardian and kills the daemon.",
+        "server drops, the backlog peak and tab counters), then, when it ends, the report\n"
+        "since the last play or resume; on status it prints that report, judging the reader\n"
+        "rate only over at least 1 s. The command finds the server from JUPYTER_SERVER_URL,\n"
+        "else from the one running server whose root_dir is JUPYTER_SERVER_ROOT, and\n"
+        "authenticates with JUPYTERHUB_API_TOKEN, JPY_API_TOKEN, JUPYTER_TOKEN or that\n"
+        "server's record. Audibility needs a connected JupyterLab tab. player stop ends\n"
+        "playback and leaves the PulseAudio daemon; the top-level stop stops the source\n"
+        "guardian and kills the daemon.",
         epilog="examples:\n"
         "  jupyterlab_audio player status\n"
         "  jupyterlab_audio player play a.wav\n"
@@ -1506,9 +1513,9 @@ def main(argv=None) -> int:
     player_sub = p_player.add_subparsers(dest="player_action", required=True)
     debug_help = (
         "on play, print one line per second while the file plays (reader bytes and rate, the "
-        "longest read gap, server drops, the backlog peak and tab counters), then the report "
-        "for the whole play when it ends; on status, print that report since the last play or "
-        "resume, judging the reader rate only over at least 1 s"
+        "longest read gap, server drops, the backlog peak and tab counters), then, when it "
+        "ends, the report since the last play or resume; on status, print that report, "
+        "judging the reader rate only over at least 1 s"
     )
 
     p_play = player_sub.add_parser(

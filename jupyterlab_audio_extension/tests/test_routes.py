@@ -337,6 +337,55 @@ def test_the_capture_heartbeat_is_renamed_into_place_atomically(tmp_path, monkey
     assert stamp is not None and stamp.isdigit()
 
 
+# -- capture lock ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def capture_holder(voice_sink_path):
+    """Another process holding the capture lock of this test's sink; listed before the server
+    fixtures, so it holds the lock before the extension loads."""
+    from jupyterlab_audio_extension.sink import CAPTURE_LOCK_NAME
+
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl, os, sys\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "os.write(fd, str(os.getpid()).encode())\n"
+            "print('locked', flush=True)\n"
+            "sys.stdin.read()",
+            os.path.join(os.path.dirname(voice_sink_path), CAPTURE_LOCK_NAME),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout.readline() == "locked\n"
+        yield child
+    finally:
+        child.stdin.close()
+        child.wait()
+
+
+async def test_a_server_refused_the_capture_lock_answers_stream_with_409_and_writes_no_heartbeat(
+    capture_holder, jp_serverapp, jp_ws_fetch, jp_fetch, voice_sink_path
+):
+    # DEF-BRIDGE-32: another process writes the capture FIFO, so this server refuses the
+    # tab's upgrade, never runs open() and never writes the capture heartbeat.
+    sink = jp_serverapp.web_app.settings["audio_capture_sink"]
+    assert not sink.locked.is_set() and sink.holder == capture_holder.pid
+
+    with pytest.raises(tornado.httpclient.HTTPClientError) as refused:
+        await jp_ws_fetch("jupyterlab-audio-extension", "stream")
+    assert refused.value.code == 409
+    assert _marker_stamp(voice_sink_path) is None
+    debug = await _debug_report(jp_fetch)
+    assert debug["capture"] == {"lock": "refused", "holder": capture_holder.pid}
+
+
 # -- speaker path ----------------------------------------------------------------------
 
 
@@ -724,7 +773,10 @@ async def test_the_player_route_adds_the_debug_report_only_when_asked(jp_fetch):
         "bytes": None,
         "rate": None,
         "longest_gap_ms": None,
+        "no_reads_s": None,
+        "silent_s": None,
     }
+    assert debug["capture"] == {"lock": "held", "holder": os.getpid()}
     assert debug["listeners"] == [l._debug() for l in SpeakerWebSocketHandler._listeners]
     assert debug["verdict"] == "sink: the speaker FIFO is missing"
 
@@ -775,8 +827,9 @@ async def test_player_debug_names_a_second_reader_of_the_speaker_fifo(jp_fetch, 
 async def test_a_resume_restarts_the_debug_window_and_a_short_window_is_too_short_to_judge(
     jp_fetch, jp_serverapp, speaker_path, monkeypatch
 ):
-    # ACC-PLAYER-135: the reader rate is judged only over a window of at least 1 s since the
-    # last play or resume. Nothing is written to the FIFO, so the reader makes no read.
+    # ACC-PLAYER-135 and ACC-PLAYER-139: the reader rate is judged only over a window of at
+    # least 1 s since the last play or resume. Nothing is written to the FIFO, so the reader
+    # makes no read: under 1 s that is too short to judge, from 1 s on it names the reader.
     from jupyterlab_audio_extension.routes import SpeakerWebSocketHandler
 
     wfd = _pipe_sink(speaker_path)
@@ -785,6 +838,8 @@ async def test_a_resume_restarts_the_debug_window_and_a_short_window_is_too_shor
     listener._dropped = 4092
     monkeypatch.setattr(SpeakerWebSocketHandler, "_listeners", {listener})
     reader = jp_serverapp.web_app.settings["audio_capture_speaker"]
+    clock = Clock()
+    monkeypatch.setattr(reader, "_clock", clock)
     window = ("window_s", "bytes", "rate", "longest_gap_ms")
     try:
         reader._window = (10.0, 15.0, 960000, 0.03)
@@ -793,15 +848,23 @@ async def test_a_resume_restarts_the_debug_window_and_a_short_window_is_too_shor
         assert debug["verdict"] == "server: dropped 4092 B for tab 0, backlog peak 0 B of 96000"
 
         await _player(jp_fetch, {"action": "resume"})
+        clock.advance(0.5)
         debug = await _debug_report(jp_fetch)
         assert [debug["reader"][key] for key in window] == [None, None, None, None]
+        assert debug["reader"]["no_reads_s"] == 0.5
         assert debug["listeners"][0]["dropped_bytes"] == 0
         assert debug["verdict"] == (
-            "no reader window to judge: no play or resume yet, or no reads since; "
+            "reader window 0.5 s is too short to judge (under 1 s); "
             "after the reader: no failing hop"
         )
 
+        clock.advance(1.0)
+        debug = await _debug_report(jp_fetch)
+        assert debug["reader"]["no_reads_s"] == 1.5
+        assert debug["verdict"] == "reader: no reads for 1.5 s since the last play or resume"
+
         reader._window = (0.0, 0.2, 27200, 0.02)
+        reader._last = clock()  # a read just now, so the silence is short and the window is judged
         debug = await _debug_report(jp_fetch)
         assert debug["reader"]["rate"] == 136000
         assert debug["verdict"] == (
@@ -809,6 +872,46 @@ async def test_a_resume_restarts_the_debug_window_and_a_short_window_is_too_shor
             "after the reader: no failing hop"
         )
     finally:
+        os.close(wfd)
+
+
+async def test_a_reader_that_goes_silent_after_a_read_is_named_while_its_file_plays(
+    jp_fetch, jp_serverapp, speaker_path, monkeypatch
+):
+    # ACC-PLAYER-139: a reader that delivered audio and then stopped is named from its
+    # trailing silence while a file plays; once the file ends the silence is expected.
+    read = threading.Event()
+    wfd = _pipe_sink(speaker_path)
+    settings = jp_serverapp.web_app.settings
+    player = settings["audio_capture_player"]
+    spawn = Spawns()
+    monkeypatch.setattr(player, "_spawn", spawn)
+    reader = settings["audio_capture_speaker"]
+    clock = Clock()
+    monkeypatch.setattr(reader, "_clock", clock)
+    reader.listener = lambda data: read.set()
+    try:
+        root = Path(jp_serverapp.contents_manager.root_dir)
+        (root / "silent.wav").write_bytes(b"RIFF")
+        # A real play marks the reader at clock 100.0 and leaves its file playing.
+        await _player(jp_fetch, {"action": "play", "path": "silent.wav"})
+        os.write(wfd, b"\x01" * 4092)
+        read.wait()  # the reader made this read after the mark
+        clock.advance(1.5)
+        debug = await _debug_report(jp_fetch)
+
+        assert debug["reader"]["no_reads_s"] is None
+        assert debug["reader"]["silent_s"] == 1.5
+        assert debug["verdict"] == "reader: no reads for 1.5 s since the last read"
+
+        spawn.processes[0].finish(0)
+        _join(player, 1)  # the file ended, so no audio is expected now
+        debug = await _debug_report(jp_fetch)
+
+        assert debug["reader"]["silent_s"] == 1.5
+        assert debug["verdict"].startswith("reader window 0.0 s is too short to judge")
+    finally:
+        reader.listener = None
         os.close(wfd)
 
 
@@ -859,14 +962,15 @@ async def test_a_debug_play_streams_one_line_per_second_while_its_file_plays_the
     (root / "a.wav").write_bytes(b"RIFF")
     _tone_wav(root / "b.wav", seconds=0.5)
     player = jp_serverapp.web_app.settings["audio_capture_player"]
-    # The reader's (bytes read, longest gap, clock) at the baseline and at each of four ticks.
+    # The reader's (bytes read, longest gap, clock) at the baseline and at each of four ticks;
+    # the third interval is 1.5 s, so the rate is bytes divided by the interval.
     samples = iter(
         [
             (0, 0.0, 0.0),
             (192000, 0.02, 1.0),
             (384000, 0.021, 2.0),
-            (520000, 0.4, 3.0),
-            (520000, 1.0, 4.0),
+            (520000, 0.4, 3.5),
+            (520000, 1.0, 4.5),
         ]
     )
     monkeypatch.setattr(
@@ -915,7 +1019,7 @@ async def test_a_debug_play_streams_one_line_per_second_while_its_file_plays_the
     assert [
         (second["bytes"], second["rate"], second["longest_gap_ms"], second["listeners"])
         for second in seconds
-    ] == [(192000, 192000, 21, []), (136000, 136000, 400, []), (0, 0, 1000, [])]
+    ] == [(192000, 192000, 21, []), (136000, 90667, 400, []), (0, 0, 1000, [])]
     assert final["playing"] == [] and final["queue"] == []
     debug = final["debug"]
     assert debug["seconds"] == seconds
@@ -1015,6 +1119,8 @@ async def test_a_debug_play_answers_once_when_its_file_ends_and_plain_calls_answ
         }
         assert debug["seconds"] == [{**_IDLE_SECOND, "listeners": [quiet]}] * 2
         assert debug["reader"]["window_s"] is None and debug["reader"]["bytes"] is None
+        # both plays marked at clock 100.0 and two ticks advanced it 2 s with no read
+        assert debug["reader"]["no_reads_s"] == 2.0
         assert debug["verdict"] == "sink: the speaker FIFO is missing"
     finally:
         SpeakerWebSocketHandler._listeners.discard(listener)
@@ -1123,6 +1229,8 @@ _CLEAN = {
         "bytes": 960000,
         "rate": 192000,
         "longest_gap_ms": 30,
+        "no_reads_s": None,
+        "silent_s": None,
     },
     "listeners": [
         {
@@ -1149,6 +1257,10 @@ def _set(path, value):
         target[last] = value
 
     return change
+
+
+# A window since the last play or resume with no read yet.
+_UNREAD = [_set(("reader", key), None) for key in ("window_s", "bytes", "rate", "longest_gap_ms")]
 
 
 @pytest.mark.parametrize(
@@ -1220,13 +1332,46 @@ def _set(path, value):
         ),
         (
             "ready",
-            [
-                _set(("reader", "window_s"), None),
-                _set(("reader", "bytes"), None),
-                _set(("reader", "rate"), None),
-            ],
-            "no reader window to judge: no play or resume yet, or no reads since; "
+            _UNREAD,
+            "no reader window to judge: no play or resume yet; after the reader: no failing hop",
+        ),
+        (
+            "ready",
+            [*_UNREAD, _set(("reader", "no_reads_s"), 1.5)],
+            "reader: no reads for 1.5 s since the last play or resume",
+        ),
+        (
+            "ready",
+            # judged at exactly 1 s
+            [*_UNREAD, _set(("reader", "no_reads_s"), 1.0)],
+            "reader: no reads for 1.0 s since the last play or resume",
+        ),
+        (
+            "ready",
+            [*_UNREAD, _set(("reader", "no_reads_s"), 0.5)],
+            "reader window 0.5 s is too short to judge (under 1 s); "
             "after the reader: no failing hop",
+        ),
+        (
+            "ready",
+            # a healthy window, then a trailing silence after the last read
+            [_set(("reader", "silent_s"), 60.0)],
+            "reader: no reads for 60.0 s since the last read",
+        ),
+        (
+            "ready",
+            [
+                _set(("reader", "silent_s"), 0.5),
+                _set(("reader", "window_s"), 0.2),
+                _set(("reader", "rate"), 136000),
+            ],
+            "reader window 0.2 s is too short to judge (under 1 s); "
+            "after the reader: no failing hop",
+        ),
+        (
+            "missing",
+            [*_UNREAD, _set(("reader", "no_reads_s"), 1.5)],
+            "sink: the speaker FIFO is missing",
         ),
         (
             "ready",
@@ -1254,7 +1399,26 @@ def test_the_debug_verdict_names_the_first_failing_hop(sink, changes, verdict):
     report = copy.deepcopy(_CLEAN)
     for change in changes:
         change(report)
-    assert _verdict({"state": sink}, report) == verdict
+    assert _verdict({"state": sink}, report, playing=True) == verdict
+
+
+def test_a_paused_player_is_not_named_as_a_silent_reader():
+    # ACC-PLAYER-139: a paused player explains the trailing silence, so it is not a failure.
+    from jupyterlab_audio_extension.routes import _verdict
+
+    report = copy.deepcopy(_CLEAN)
+    report["reader"]["silent_s"] = 60.0
+    assert _verdict({"state": "ready"}, report, paused=True, playing=True) == "no failing hop"
+
+
+def test_an_idle_player_after_a_play_is_not_named_as_a_silent_reader():
+    # ACC-PLAYER-139: once a play ends, the trailing silence is expected, so the reader
+    # is not named; status --debug after a finished play reports no failing hop.
+    from jupyterlab_audio_extension.routes import _verdict
+
+    report = copy.deepcopy(_CLEAN)
+    report["reader"]["silent_s"] = 60.0
+    assert _verdict({"state": "ready"}, report, playing=False) == "no failing hop"
 
 
 async def test_player_status_reports_where_captured_audio_is_delivered(
@@ -1542,6 +1706,89 @@ async def test_a_soft_reload_hands_the_speaker_lock_to_the_new_reader(
     assert first._lock_fd is None
     assert len(_descriptors_on(lock)) == 1
     assert Path(lock).read_text() == str(os.getpid())
+
+
+async def test_a_soft_reload_hands_the_capture_lock_to_the_new_sink(
+    jp_serverapp, soft_reload, voice_sink_path
+):
+    # DEF-BRIDGE-32: the old sink releases the lock in close(), before the new load starts
+    # its sink, which takes it in start().
+    from jupyterlab_audio_extension.sink import CAPTURE_LOCK_NAME
+
+    settings = jp_serverapp.web_app.settings
+    first = settings["audio_capture_sink"]
+    assert first.locked.is_set()
+    await soft_reload()
+
+    sink = settings["audio_capture_sink"]
+    lock = os.path.join(os.path.dirname(voice_sink_path), CAPTURE_LOCK_NAME)
+    assert sink is not first and sink.locked.is_set()
+    assert first._lock_fd is None
+    assert len(_descriptors_on(lock)) == 1
+    assert Path(lock).read_text() == str(os.getpid())
+
+
+class LockTicker:
+    """A sibling server's lock retry driven by the test: one attempt per tick."""
+
+    def __init__(self):
+        self.ticks = threading.Event()
+        self.attempted = threading.Event()
+
+    def wait(self, stop):
+        self.ticks.wait()
+        self.ticks.clear()
+        return stop.is_set()
+
+    def tick(self):
+        self.ticks.set()
+
+
+async def test_a_soft_reload_keeps_a_retrying_sibling_out_of_the_capture_lock(
+    jp_serverapp, soft_reload, voice_sink_path, monkeypatch
+):
+    # DEF-BRIDGE-32: the old sink closes immediately before the new one starts, so a
+    # sibling server retrying the lock cannot take the FIFO while the old player and
+    # reader close. With the old order the sibling wins at the reader's close.
+    from jupyterlab_audio_extension import sink as sink_module
+
+    settings = jp_serverapp.web_app.settings
+    old_sink = settings["audio_capture_sink"]
+    ticker = LockTicker()
+    monkeypatch.setattr(sink_module, "_retry_wait", ticker.wait)
+    sibling = sink_module.FifoSink(voice_sink_path, jp_serverapp.log)
+    take_lock = sibling._take_lock
+
+    def take_lock_and_record():
+        take_lock()
+        ticker.attempted.set()
+
+    monkeypatch.setattr(sibling, "_take_lock", take_lock_and_record)
+    old_reader = settings["audio_capture_speaker"]
+    close_reader = old_reader.close
+
+    def close_and_retry():
+        # Runs inside the reload, after the new sink has started in the phased order:
+        # release one retry attempt and wait until it finished.
+        close_reader()
+        ticker.tick()
+        ticker.attempted.wait()
+
+    monkeypatch.setattr(old_reader, "close", close_and_retry)
+    try:
+        sibling.start()
+        assert not sibling.locked.is_set()
+        ticker.attempted.clear()
+        await soft_reload()
+
+        assert ticker.attempted.is_set()  # the sibling tried at the reader's close
+        assert not sibling.locked.is_set()
+        sink = settings["audio_capture_sink"]
+        assert sink is not old_sink and sink.locked.is_set()
+        assert settings["audio_capture_speaker"].locked.is_set()
+    finally:
+        ticker.tick()  # release the retry loop so close() can join its thread
+        sibling.close()
 
 
 async def test_a_second_load_replaces_the_player(jp_serverapp, soft_reload):

@@ -67,6 +67,14 @@ Automated tests and the state they leave behind
   - root-cause: 2026-12-02T09:29:03Z @kj the lifecycle helpers use cli.DEFAULT_SINK_PATH instead of the fixture's temp sink
   - log: 2026-12-02T09:29:03Z @kj added
   - log: 2026-12-02T11:17:44Z @kj closed: fixed: test_pulse_integration drives the pulse_server fixture and a temp sink
+- [x] `DEF-TEST-35-RATE-DIVISION` **Stream test never checks the per-second rate division** - MINOR; the debug stream test scripts every reader interval as exactly 1.0 s (test_routes.py:863), so bytes equal rate in every asserted sample and a rate computed without the division still passes
+  - evidence: the stream test uses unequal scripted intervals 0, 1, 2, 3.5, 4.5 s and expects 90667 B/s over 1.5 s; pytest 254 passed; review r3 SHIP
+  - root-cause: 2026-12-08T11:25:32Z @kj the test scripts every reader interval as exactly 1.0 s, so bytes equal rate in each sample and a rate without the division still passes
+  - test-tags: UNIT
+  - repro: replace round((total - read) / (now - then)) with total - read in routes.py; the stream test still passes
+  - log: 2026-12-07T20:52:56Z @kj added
+  - log: 2026-12-07T20:53:06Z @kj edited test-tags added "UNIT"
+  - log: 2026-12-08T11:25:38Z @kj closed
 
 ## Server bridge `BRIDGE`
 
@@ -114,9 +122,15 @@ Server websocket handler and the FIFO sink
   - log: 2026-09-28T12:05:43Z @kj closed: fixed: \_open_fifo discards the queue on every poll while no reader is attached
   - log: 2026-11-06T16:30:02Z @kj coded OLD-AUDIO
   - log: 2026-11-11T23:47:46Z @kj amended text "frames that arrive while no reader holds the FIFO stay in the sink queue (up to 256 frames, 5 s) and are written to the next reader however much later it attaches; found by Galata A1 after D4 in a --repeat-each run; `jupyterlab_voice_capture_extension/sink.py`" -> "frames that arrive while no reader holds the FIFO stay in the sink queue (up to 256 frames, 5 s) and are written to the next reader however much later it attaches; found by Galata A1 after D4 in a --repeat-each run; `jupyterlab_audio_extension/sink.py`"; reason: module renamed
-- [ ] `DEF-BRIDGE-32-CAPTURE-WRITER` **Second server opens the live capture FIFO** - MINOR; every /opt/conda server loads the server half with the live default sink, so another project's test server holds a write fd on /run/voice/pulseaudio.fifo and its /stream sets the capturing marker; harm needs its test tab to stream a microphone, never logged; owner chose the speaker fix first
+- [x] `DEF-BRIDGE-32-CAPTURE-WRITER` **Second server opens the live capture FIFO** - MINOR; every /opt/conda server loads the server half with the live default sink, so another project's test server holds a write fd on /run/voice/pulseaudio.fifo and its /stream sets the capturing marker; harm needs its test tab to stream a microphone, never logged; owner chose the speaker fix first
+  - evidence: one server holds the capture FIFO under `.capture.lock`; a refused server answers `/stream` with 409, never opens the FIFO and never writes the marker; deterministic sibling test; review r3 SHIP; pytest 254, Galata 50 passed
+  - root-cause: 2026-12-08T11:25:31Z @kj every /opt/conda server loads the server half with the live default sink, so any test server can open the capture FIFO and set its marker; no lock guarded the capture writer
+  - test-tags: UNIT
   - repro: start a Galata server of another project while the live lab runs; /proc/<pid>/fd of that server links /run/voice/pulseaudio.fifo
   - log: 2026-12-07T15:17:43Z @kj added
+  - log: 2026-12-07T20:50:38Z @kj owner 2026-12-07: include in the hardening campaign; fix like the speaker side, one server holds the capture FIFO under a lock beside it, a refused server never opens it
+  - log: 2026-12-07T20:53:06Z @kj edited test-tags added "UNIT"
+  - log: 2026-12-08T11:25:38Z @kj closed
 
 ## Lifecycle `LIFE`
 
@@ -308,6 +322,14 @@ Server-side player and its transport state
   - root-cause: 2026-11-13T18:03:35Z @kj PlayerHandler.post was a plain method that called Player.play on the loop; play waits START_GRACE_S (0.2 s) on paplay to read a refusal
   - log: 2026-11-13T18:03:35Z @kj added
   - log: 2026-11-13T18:07:01Z @kj closed
+- [x] `DEF-PLAYER-36-STALE-COMMENTS` **Debug comments state the wrong baseline** - MINOR; routes.py:151-152 says the tab ring report is kept at that play though resume also marks; routes.py:465 says a tab with no report since a play or resume, but the tab field is None when it held no report at the mark
+  - evidence: `routes.py` comments now say at that play or resume and describe a tab with no ring counters correctly; lint clean; review r3 SHIP; Galata 50 passed
+  - root-cause: 2026-12-08T11:25:32Z @kj the comments predate resume marking the stream: one says the report is kept at that play, the other words the tab field condition wrongly; the field is None exactly when the tab held no report at the mark
+  - test-tags: UNIT
+  - repro: read routes.py:151-152 and :465 against _mark at routes.py:218-225 and post() at :332-333
+  - log: 2026-12-07T20:52:56Z @kj added
+  - log: 2026-12-07T20:53:06Z @kj edited test-tags added "UNIT"
+  - log: 2026-12-08T11:25:39Z @kj closed
 
 ## Agent skill `AGENT`
 
@@ -324,6 +346,14 @@ The shipped skill an AI assistant reads to play sound in the browser and run the
   - log: 2026-11-24T18:51:39Z @kj root-cause recorded; reason: tmp/workflows/cli-scan/report.json records the route shipped while the CLI kept only install, validate, start and stop
   - log: 2026-11-24T18:51:43Z @kj overrides ACC-AGENT-45-SKILL removed - ACC-AGENT-45-SKILL was amended to the CLI-first skill, so the override recorded against the paplay-era skill is stale
   - log: 2026-11-24T19:20:41Z @kj closed: fixed
+- [x] `DEF-AGENT-34-QUEUED-LINE` **Skill says a queued debug play prints every second** - MINOR; SKILL.md:13 says play --debug waits until the file ends printing one line per second; a queued file prints nothing until it starts (routes.py:370-374), so an agent reads the quiet wait as a failure
+  - evidence: `SKILL.md` now says a queued file prints no per-second line until it starts; the every-text doc test asserts both texts; pytest 254 passed; review r3 SHIP
+  - root-cause: 2026-12-08T11:25:31Z @kj `SKILL.md` says `play --debug` prints one line per second for the whole wait, but a queued file prints nothing until it starts
+  - test-tags: UNIT
+  - repro: play a file, then play --debug a second file in queue mode; no line prints until the first file ends
+  - log: 2026-12-07T20:52:56Z @kj added
+  - log: 2026-12-07T20:53:06Z @kj edited test-tags added "UNIT"
+  - log: 2026-12-08T11:25:38Z @kj closed
 
 ## Audio Settings page `PAGE`
 
@@ -338,6 +368,14 @@ The Audio Settings main-area tab, its cards and its controls
   - root-cause: 2026-11-26T07:35:50Z @kj JupyterLab's switch.css sets .jp-switch:hover background-color to var(--jp-layout-color2); the page set no override
   - log: 2026-11-26T07:35:50Z @kj added
   - log: 2026-11-26T07:35:56Z @kj closed: fixed; reason: the evidence must cite every gate the fix was accepted on: build, Jest counts, lint, Galata counts and the run 1 flake, the hover assertion result
+- [x] `DEF-PAGE-33-SAVE-CLAIM` **Settings header claims every change saves at once** - MEDIUM; the Audio Settings subtitle says Changes save immediately (src/settings.ts:52), but the dictation extension's voice card in this panel saves only on its Save button and closing the panel drops its edits; fix: end the subtitle at Microphone capture and playback
+  - evidence: settings header now says exactly Microphone capture and playback.; verified on the built tree; Jest 122 passed; review r3 SHIP
+  - root-cause: 2026-12-08T11:25:31Z @kj the subtitle "Changes save immediately" claims the whole panel auto-saves; only the audio card does, while the dictation voice card in this panel saves on its Save button
+  - test-tags: UNIT
+  - repro: open Audio Settings with the dictation extension installed; edit a voice profile; the header says changes save immediately, the card shows Unsaved changes
+  - log: 2026-12-07T20:51:21Z @kj added
+  - log: 2026-12-07T20:53:06Z @kj edited test-tags added "UNIT"
+  - log: 2026-12-08T11:25:38Z @kj closed
 
 ## Virtual source recording `REC`
 

@@ -220,7 +220,7 @@ describe('AudioSettings tab board', () => {
     expect(root().querySelector('h1')!.textContent).toBe('Audio Settings');
     expect(
       root().querySelector('.jp-AudioSettings-subtitle')!.textContent
-    ).toBe('Microphone capture and playback. Changes save immediately.');
+    ).toBe('Microphone capture and playback.');
     const sections = Array.from(board().children).filter(node =>
       node.classList.contains('jp-AudioSettings-card')
     );
@@ -248,7 +248,7 @@ describe('AudioSettings tab board', () => {
     expect(children[0].querySelector('h1')!.textContent).toBe('Audio Settings');
     expect(
       children[0].querySelector('.jp-AudioSettings-subtitle')!.textContent
-    ).toBe('Microphone capture and playback. Changes save immediately.');
+    ).toBe('Microphone capture and playback.');
     expect(children[1].querySelector('.jp-AudioSettings-board')).toBe(board());
     expect(
       children[1].querySelector('.jp-AudioSettings-footer')

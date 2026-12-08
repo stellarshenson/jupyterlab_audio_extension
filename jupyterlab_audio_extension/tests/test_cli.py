@@ -1225,6 +1225,7 @@ _DEBUG = {
         "rate": 136000,
         "longest_gap_ms": 120,
     },
+    "capture": {"lock": "held", "holder": 421},
     "listeners": [
         {
             "dropped_bytes": 0,
@@ -1248,6 +1249,7 @@ _DEBUG_LINES = [
     "event 1.20 s ago: start 1 pid 4242",
     "reader: lock held (pid 421); other readers: 977 (python -m jupyter lab); "
     "window 4.0 s, 544000 B read; rate 136000 B/s of 192000; longest gap 120 ms",
+    "capture: lock held (pid 421)",
     "tab 0: server dropped 0 B, backlog peak 8184 B; underruns 1, overflow skips 0, "
     "refills 2, interruptions 1, sample rate 48000",
     "verdict: reader: second reader on speaker.fifo: pid 977 (python -m jupyter lab)",
@@ -1319,7 +1321,7 @@ _SECOND_LINES = [
 ]
 
 
-def test_player_play_debug_prints_each_second_then_the_whole_play_report(
+def test_player_play_debug_prints_each_second_then_the_report(
     player_server, capsys
 ):
     # ACC-PLAYER-135: the route streams the state, one JSON line per second, then the
@@ -1348,6 +1350,63 @@ def test_player_play_debug_prints_each_second_then_the_whole_play_report(
         _SECOND_LINES[0],
         "debug: the server sent no debug report; reload the Jupyter server to load this version",
     ]
+
+
+def test_player_debug_prints_no_reads_since_the_last_play_or_resume_and_dashes_for_a_missing_capture_lock(
+    player_server, capsys
+):
+    # ACC-PLAYER-139: a window of at least 1 s with no read prints in place of the window;
+    # a server that sends no capture lock (DEF-BRIDGE-32) prints dashes.
+    reader = {
+        **_DEBUG["reader"],
+        "other_readers": [],
+        "window_s": None,
+        "bytes": None,
+        "rate": None,
+        "longest_gap_ms": None,
+        "no_reads_s": 1.5,
+    }
+    debug = {key: value for key, value in _DEBUG.items() if key != "capture"}
+    debug.update(reader=reader, verdict="reader: no reads for 1.5 s since the last play or resume")
+    player_server.responder = lambda handler: (
+        200,
+        json.dumps(dict(_STATE, debug=debug)),
+        "application/json",
+    )
+
+    assert cli.main(["player", "status", "--debug"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert (
+        "reader: lock held (pid 421); other readers: none; no reads for 1.5 s since the last "
+        "play or resume; rate - B/s of 192000; longest gap - ms"
+    ) in lines
+    assert "capture: lock - (pid -)" in lines
+    assert lines[-1] == "verdict: reader: no reads for 1.5 s since the last play or resume"
+
+
+def test_the_debug_help_readme_and_audio_player_texts_name_the_window_since_the_last_play_or_resume(
+    capsys,
+):
+    # ACC-PLAYER-139: the debug report covers the time since the last play or resume, and
+    # every text that describes it says so.
+    texts = []
+    for argv in (["player", "--help"], ["player", "play", "--help"]):
+        with pytest.raises(SystemExit):
+            cli.main(argv)
+        texts.append(capsys.readouterr().out)
+    root = pathlib.Path(__file__).resolve().parents[2]
+    texts += [
+        (root / name).read_text()
+        for name in (
+            "README.md",
+            ".agents/skills/jupyterlab-audio-extension/SKILL.md",
+            "src/index.ts",
+        )
+    ]
+    for text in texts:
+        text = " ".join(text.split())
+        assert "whole play" not in text and "whole-play" not in text
+        assert "since the last play or resume" in text
 
 
 def test_player_play_debug_json_waits_without_a_read_timeout_and_prints_the_answer_verbatim(

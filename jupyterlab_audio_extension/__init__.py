@@ -51,24 +51,35 @@ def _sink_path(config):
     )
 
 
+def _close_connections(settings):
+    """Close every open /stream and /speaker connection, so their tabs reconnect."""
+    for key in (CONNECTIONS_KEY, "voice_capture_connections"):
+        for connection in list(settings.get(key, ())):
+            connection.close(RECONNECT_CLOSE_CODE, "audio-capture server extension closed")
+
+
+def _close_owned(settings, *keys):
+    """Pop and close the objects a load keeps in web_app.settings."""
+    for key in keys:
+        owned = settings.pop(key, None)
+        if owned is not None:
+            owned.close()
+
+
 def _close_load(settings):
     """Close what a load keeps in web_app.settings: every open /stream and /speaker
     connection, the FIFO sink, the speaker reader and the player. A 1.0.18 load kept only
     the sink; the 1.1.8 package used the voice_capture_* keys."""
-    for key in (CONNECTIONS_KEY, "voice_capture_connections"):
-        for connection in list(settings.get(key, ())):
-            connection.close(RECONNECT_CLOSE_CODE, "audio-capture server extension closed")
-    for key in (
+    _close_connections(settings)
+    _close_owned(
+        settings,
         "audio_capture_sink",
         "audio_capture_speaker",
         "audio_capture_player",
         "voice_capture_sink",
         "voice_capture_speaker",
         "voice_capture_player",
-    ):
-        owned = settings.pop(key, None)
-        if owned is not None:
-            owned.close()
+    )
 
 
 def _load_jupyter_server_extension(server_app):
@@ -80,14 +91,20 @@ def _load_jupyter_server_extension(server_app):
         JupyterLab application instance
     """
     settings = server_app.web_app.settings
-    # A soft reload loads again in the same server without calling the unload hook.
-    _close_load(settings)
+    # A soft reload loads again in the same server without calling the unload hook. Close
+    # the player first, while the old sink still holds the capture lock, then close each
+    # FIFO owner immediately before its replacement starts, so a sibling server retrying
+    # the lock never takes the FIFO in the gap (DEF-BRIDGE-32).
+    _close_connections(settings)
+    _close_owned(settings, "audio_capture_player", "voice_capture_player")
     config = AudioCapture(config=server_app.config)
     config.sink_path = _sink_path(server_app.config)
     sink = FifoSink(config.sink_path, server_app.log)
-    sink.start()
     speaker_path = os.path.join(os.path.dirname(config.sink_path), SPEAKER_FIFO_NAME)
     reader = SpeakerReader(speaker_path, server_app.log)
+    _close_owned(settings, "audio_capture_sink", "voice_capture_sink")
+    sink.start()
+    _close_owned(settings, "audio_capture_speaker", "voice_capture_speaker")
     reader.start()
     settings["audio_capture_sink"] = sink
     settings["audio_capture_speaker"] = reader

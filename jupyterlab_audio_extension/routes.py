@@ -65,7 +65,8 @@ class AudioCaptureWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHand
 
     Auth is enforced by ``@ws_authenticated`` on ``get`` (C1). Only one producer streams
     at a time: a new connection takes over and closes the previous one (last-writer-wins,
-    D3).
+    D3). A server without the capture lock refuses the upgrade with 409, so its tab never
+    shows capture on while another server writes the FIFO.
     """
 
     # Class-level reference to the currently streaming handler (single producer).
@@ -107,6 +108,8 @@ class AudioCaptureWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHand
 
     @ws_authenticated
     async def get(self, *args, **kwargs):
+        if not self._sink.locked.is_set():
+            raise tornado.web.HTTPError(409)
         return await super().get(*args, **kwargs)
 
     def open(self, *args, **kwargs):
@@ -149,7 +152,7 @@ class SpeakerWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
     _listeners: "set[SpeakerWebSocketHandler]" = set()
 
     # Debug counters since the last play or resume (ACC-PLAYER-135): bytes dropped, the
-    # backlog peak, and the tab's latest ring report with its value at that play.
+    # backlog peak, and the tab's latest ring report with its value at that play or resume.
     _dropped = 0
     _peak = 0
     _tab = None
@@ -310,9 +313,9 @@ class PlayerHandler(APIHandler):
 
     The body is ``{action, mode?, path?, debug?}`` and the answer is the JSON player state;
     ``debug: true`` adds the debug report. A debug play answers when its file ends, with
-    the report for the whole play and its per-second samples; a client that accepts
-    application/x-ndjson gets the state, one line per second and the report as JSON lines.
-    A refused request answers 400 with a message naming the problem.
+    the report since the last play or resume and its per-second samples; a client that
+    accepts application/x-ndjson gets the state, one line per second and the report as
+    JSON lines. A refused request answers 400 with a message naming the problem.
     """
 
     def initialize(self, player=None, speaker=None, capture=None, seconds=None):
@@ -349,7 +352,9 @@ class PlayerHandler(APIHandler):
             await self._follow(file_id, state)
             return
         if body.get("debug") is True:
-            state["debug"] = _debug(self._player, self._speaker, state["sink"])
+            state["debug"] = _debug(
+                self._player, self._speaker, self._capture, state["sink"], state["paused"]
+            )
         self.write(state)
 
     async def _follow(self, file_id, state):
@@ -378,7 +383,9 @@ class PlayerHandler(APIHandler):
             state = self._player.status()
             state["sink"] = _sink_state(self._speaker.path)
             state["capture"] = self._capture.path
-            state["debug"] = _debug(self._player, self._speaker, state["sink"])
+            state["debug"] = _debug(
+                self._player, self._speaker, self._capture, state["sink"], state["paused"]
+            )
             state["debug"]["files"] = files
             state["debug"]["seconds"] = seconds
             if stream:
@@ -402,17 +409,19 @@ def _mark(reader):
         listener._mark()
 
 
-def _debug(player, reader, sink):
-    """The debug report (ACC-PLAYER-135): the player, reader, server and tab hops, and a
-    verdict naming the first failing hop."""
+def _debug(player, reader, capture, sink, paused=False):
+    """The debug report (ACC-PLAYER-135): the player, reader, server and tab hops, the
+    capture lock, and a verdict naming the first failing hop."""
+    playing = bool(player.status()["playing"])
     report = player.debug()
     report["reader"] = reader.debug()
+    report["capture"] = capture.debug()
     report["listeners"] = [listener._debug() for listener in SpeakerWebSocketHandler._listeners]
-    report["verdict"] = _verdict(sink, report)
+    report["verdict"] = _verdict(sink, report, paused, playing)
     return report
 
 
-def _verdict(sink, report):
+def _verdict(sink, report, paused=False, playing=False):
     """The first failing hop in path order, or 'no failing hop'; an unjudged reader window
     is noted first."""
     if sink["state"] != "ready":
@@ -427,12 +436,15 @@ def _verdict(sink, report):
     if reader["other_readers"]:
         other = reader["other_readers"][0]
         return f"reader: second reader on speaker.fifo: pid {other['pid']} ({other['cmd']})"
-    window = reader["window_s"]
+    no_reads = reader["no_reads_s"]
+    if no_reads is not None and no_reads >= READER_MIN_WINDOW_S:
+        return f"reader: no reads for {no_reads} s since the last play or resume"
+    silent = reader["silent_s"]
+    if playing and not paused and silent is not None and silent >= READER_MIN_WINDOW_S:
+        return f"reader: no reads for {silent} s since the last read"
+    window = reader["window_s"] if no_reads is None else no_reads
     if window is None:
-        note = (
-            "no reader window to judge: no play or resume yet, or no reads since; "
-            "after the reader: "
-        )
+        note = "no reader window to judge: no play or resume yet; after the reader: "
     elif window < READER_MIN_WINDOW_S:
         note = (
             f"reader window {window} s is too short to judge "
@@ -462,7 +474,8 @@ def _listener_verdict(listeners):
                 f"server: dropped {listener['dropped_bytes']} B for tab {index}, "
                 f"backlog peak {listener['backlog_peak']} B of {MAX_PENDING_SPEAKER_BYTES}"
             )
-    # A tab with no report since a play or resume has no ring counters to judge.
+    # A tab that held no report at the last play or resume, or connected after it, has no
+    # ring counters to judge.
     tabs = [(index, listener["tab"]) for index, listener in enumerate(listeners) if listener["tab"]]
     for index, tab in tabs:
         if tab["sampleRate"] != TAB_SAMPLE_RATE:

@@ -48,8 +48,7 @@ export class AudioSettings extends Widget {
     title.textContent = 'Audio Settings';
     const subtitle = document.createElement('p');
     subtitle.className = 'jp-AudioSettings-subtitle';
-    subtitle.textContent =
-      'Microphone capture and playback. Changes save immediately.';
+    subtitle.textContent = 'Microphone capture and playback.';
     head.append(title, subtitle);
 
     const body = document.createElement('div');

@@ -56,6 +56,8 @@ class SpeakerReader:
         self.holder = None
         # Reads since mark(): (first, last, bytes, longest gap); () once marked, None before.
         self._window = None
+        # Clock of the latest mark(); None before the first.
+        self._marked = None
         # Guards the window and the per-second fields: the reader thread updates them while
         # the IOLoop marks and samples.
         self._stats = threading.Lock()
@@ -92,7 +94,9 @@ class SpeakerReader:
 
     def mark(self):
         """Start a new debug window of the read rate and the longest read gap."""
+        now = self._clock()
         with self._stats:
+            self._marked = now
             self._window = ()
 
     def sample(self):
@@ -109,15 +113,22 @@ class SpeakerReader:
             return self._total, stretch, now
 
     def debug(self):
-        """The reader hop of the player debug report."""
+        """The reader hop of the player debug report; no_reads_s is the time since the
+        latest mark while no read came after it, and silent_s the time since the latest
+        read after a mark, each None when it does not apply."""
         held = self.locked.is_set()
-        rate = gap = window_s = total = None
+        now = self._clock()
+        rate = gap = window_s = total = no_reads = silent = None
         window = self._window
-        if window:
+        if window == ():
+            no_reads = round(now - self._marked, 2)
+        elif window:
             first, last, total, longest = window
             window_s = round(last - first, 2)
             rate = round(total / (last - first)) if last > first else None
             gap = round(longest * 1000)
+        if self._marked is not None:
+            silent = round(now - max(self._marked, self._last), 2)
         return {
             "lock": "held" if held else "waiting" if self.holder is None else "refused",
             "holder": os.getpid() if held else self.holder,
@@ -126,6 +137,8 @@ class SpeakerReader:
             "bytes": total,
             "rate": rate,
             "longest_gap_ms": gap,
+            "no_reads_s": no_reads,
+            "silent_s": silent,
         }
 
     def _take_lock(self):
