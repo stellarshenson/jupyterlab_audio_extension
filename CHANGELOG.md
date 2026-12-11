@@ -2,6 +2,28 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [1.0.70] - 2026-12-11
+
+### Added
+
+- `--dump-audio` saves a play as WAVs: the PCM the server read from `speaker.fifo` and the audio each listening tab played, with `player status --dump-audio on|off` arming the capture for every play and naming the directory (ACC-PLAYER-141)
+- A play no tab can hear is refused with a warning; `--force` and `force: true` play anyway (ACC-PLAYER-142)
+
+### Changed
+
+- The speaker ring keeps the first 500 ms of a late burst before it plays, so a late start no longer drops the first word (ACC-SPEAK-33)
+- A play queues by default; only `--now`, `mode: "now"` or a Python `now` mixes files (ACC-SPEAK-140)
+- A refused play keeps the debug window instead of resetting it (DEF-PLAYER-45)
+- A play report lists only that play's dumps (DEF-PLAYER-44)
+- `status --debug` names the reader gap and the pipe-sink drop when the longest reader gap exceeds 341 ms (DEF-PLAYER-42)
+- Held audio older than 1 s is dropped when the context runs (ACC-SPEAK-143)
+- Jest ignores spec copies under `tmp/`, so a workflow snapshot cannot fail a gate
+
+### Fixed
+
+- Held audio more than 1 s old is dropped when new audio arrives, so a later sound is held from its first chunk (DEF-SPEAK-46)
+- The no-sound refusal names a click or key press inside the tab, not outside embedded frames (ACC-PLAYER-142)
+
 ## [1.0.69] - 2026-12-08
 
 Maintenance release; no functional change since 1.0.68.

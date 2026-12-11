@@ -414,3 +414,6 @@ This journal tracks substantive work on documents, diagrams, and documentation c
 
 137. **Task [Short] - Jest stops collecting tmp/ spec copies** (v1.0.69): added `testPathIgnorePatterns: ['/node_modules/', '/tmp/']` to `jest.config.js`, closing the deferred item from entry 132<br>
      **Result**: probe under `tmp/` collected before, ignored after; run `wf_113b2b88-ba9` verifier ACCEPT; make test Jest 133/133, pytest 282, lint clean; scratch snapshots trashed.
+
+138. **Task - 1.0.70 release** (v1.0.70): publishes the played-audio batch, the speaker hold fix and the Jest tmp/ ignore as 1.0.70<br>
+     **Result**: The batch adds `--dump-audio` (server and per-tab WAVs of a play, armed per play or by `status --dump-audio on`), the start gate before the first play, the debug window kept on a refused play, a play's own dump listing, and the expired speaker hold dropped when new audio arrives. Workflows `wf_cc326465-60e`, `wf_7faab15a-ef7`, `wf_5a20f9f0-cca`, `wf_0ba2eaab-5d2`, `wf_b9ff8094-e5a` and `wf_113b2b88-ba9` ended SHIP or ACCEPT; gates Jest 133/133, pytest 282, Galata 51 passed 2 skipped, lint clean. Journal entries 132-137 record each. Published to npm and PyPI as 1.0.70 and pushed with the release commit.
