@@ -476,7 +476,8 @@ function tapSpeaker(marker: string): void {
     bytes: 0,
     playing: false,
     waiters: [],
-    bytesWaiters: []
+    bytesWaiters: [],
+    tailFrames: 0
   };
   w.__spk = spk;
   const NativeNode = window.AudioWorkletNode;
@@ -517,6 +518,19 @@ function tapSpeaker(marker: string): void {
         return;
       }
       spk.sockets.push(this);
+      // Once the tab sent tailFrames nonzero recorded frames back, it sends 'tail-end', which
+      // ends the dump's recording on the test server (jupyter_server_test_config.py).
+      const send = this.send.bind(this);
+      this.send = (data: any) => {
+        send(data);
+        if (spk.tailFrames > 0 && data instanceof ArrayBuffer) {
+          spk.tailFrames -= new Int32Array(data).filter(f => f !== 0).length;
+          if (spk.tailFrames <= 0) {
+            spk.tailFrames = 0;
+            send('tail-end');
+          }
+        }
+      };
       this.addEventListener('open', () => console.log(marker));
       // Added before the extension's onmessage, which transfers the buffer to the worklet.
       this.addEventListener('message', (ev: MessageEvent) => {
@@ -1140,6 +1154,169 @@ test.describe('player', () => {
   });
 });
 
+/** A 48 kHz stereo 16-bit wav whose frame i is (1 + i % 32000, -(1 + i % 32000)): no zero frame. */
+function rampWav(seconds: number): Buffer {
+  const rate = 48000;
+  const n = rate * seconds;
+  const wav = Buffer.alloc(44 + n * 4);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36 + n * 4, 4);
+  wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); // fmt chunk size
+  wav.writeUInt16LE(1, 20); // PCM
+  wav.writeUInt16LE(2, 22); // stereo
+  wav.writeUInt32LE(rate, 24);
+  wav.writeUInt32LE(rate * 4, 28); // bytes per second
+  wav.writeUInt16LE(4, 32); // bytes per frame
+  wav.writeUInt16LE(16, 34); // bits per sample
+  wav.write('data', 36);
+  wav.writeUInt32LE(n * 4, 40);
+  for (let i = 0; i < n; i++) {
+    const v = 1 + (i % 32000);
+    wav.writeInt16LE(v, 44 + i * 4);
+    wav.writeInt16LE(-v, 46 + i * 4);
+  }
+  return wav;
+}
+
+/** The data of a PCM 2 ch 48 kHz 16-bit wav file. */
+function wavFrames(file: string): Buffer {
+  const wav = fs.readFileSync(file);
+  expect(wav.toString('ascii', 0, 4)).toBe('RIFF');
+  expect(wav.toString('ascii', 8, 12)).toBe('WAVE');
+  let data: Buffer | null = null;
+  for (let at = 12; at + 8 <= wav.length;) {
+    const id = wav.toString('ascii', at, at + 4);
+    const size = wav.readUInt32LE(at + 4);
+    if (id === 'fmt ') {
+      expect(wav.readUInt16LE(at + 8)).toBe(1); // PCM
+      expect(wav.readUInt16LE(at + 10)).toBe(2);
+      expect(wav.readUInt32LE(at + 12)).toBe(48000);
+      expect(wav.readUInt16LE(at + 22)).toBe(16);
+    } else if (id === 'data') {
+      data = wav.subarray(at + 8, at + 8 + size);
+    }
+    at += 8 + size + (size % 2);
+  }
+  expect(data).not.toBeNull();
+  return data as Buffer;
+}
+
+/** The frames of s16le stereo PCM that are not silence. */
+function nonzeroFrames(pcm: Buffer): Buffer {
+  const frames: Buffer[] = [];
+  for (let at = 0; at + 4 <= pcm.length; at += 4) {
+    if (pcm.readInt32LE(at) !== 0) {
+      frames.push(pcm.subarray(at, at + 4));
+    }
+  }
+  return Buffer.concat(frames);
+}
+
+/** Runs in the page: resolves when the speaker AudioContext runs. */
+function awaitSpeakerRunning(): Promise<void> {
+  const ctx = (window as any).__spk.ctx as AudioContext;
+  return ctx.state === 'running'
+    ? Promise.resolve()
+    : new Promise(resolve =>
+        ctx.addEventListener('statechange', () => {
+          if (ctx.state === 'running') {
+            resolve();
+          }
+        })
+      );
+}
+
+test.describe('dump audio', () => {
+  test('ACC-PLAYER-141: player play --debug --dump-audio writes a tab WAV holding the played audio', async ({
+    page,
+    baseURL,
+    request,
+    tmpPath
+  }) => {
+    // The test server's paplay is tests/bin/paplay, which writes the file into this FIFO.
+    if (fs.existsSync(SPEAKER_FIFO)) {
+      fs.unlinkSync(SPEAKER_FIFO);
+    }
+    expect(spawnSync('mkfifo', [SPEAKER_FIFO]).status).toBe(0);
+    let report = '';
+    try {
+      const ramp = rampWav(1);
+      await galata
+        .newContentsHelper(request)
+        .uploadContent(
+          ramp.toString('base64'),
+          'base64',
+          `${tmpPath}/dump-ramp.wav`
+        );
+      const tab = await openSpeakerTab(page.context(), `${baseURL}/lab`);
+      await tab.locator(LOGO).click();
+      await tab.evaluate(awaitSpeakerRunning);
+      // The dump's recording ends once the tab sent the ramp's frames back.
+      await tab.evaluate(
+        frames => {
+          (window as any).__spk.tailFrames = frames;
+        },
+        (ramp.length - 44) / 4
+      );
+
+      // --force: the start gate has its own pytest; it keeps this play from racing the
+      // tab's running report on /speaker (ACC-PLAYER-142).
+      const child = spawn(
+        process.env.PYTHON || 'python3',
+        [
+          '-m',
+          'jupyterlab_audio_extension.cli',
+          'player',
+          'play',
+          `${tmpPath}/dump-ramp.wav`,
+          '--debug',
+          '--dump-audio',
+          '--force'
+        ],
+        {
+          env: {
+            ...process.env,
+            JUPYTER_SERVER_URL: baseURL as string,
+            JUPYTER_TOKEN: 'galata'
+          }
+        }
+      );
+      child.stdout.on('data', chunk => (report += chunk));
+      child.stderr.on('data', chunk => (report += chunk));
+      const code = await new Promise(resolve => child.on('close', resolve));
+      expect(code).toBe(0);
+
+      const server = /^dump play \d+ server: (.+)$/m.exec(report);
+      const tabWav = /^dump play \d+ tab 0: (.+)$/m.exec(report);
+      expect(server).not.toBeNull();
+      expect(tabWav).not.toBeNull();
+      const dir = path.join(
+        process.env.HOME as string,
+        '.cache',
+        'jupyterlab_audio',
+        'dumps'
+      );
+      for (const file of [server![1], tabWav![1]]) {
+        expect(path.isAbsolute(file)).toBe(true);
+        expect(path.dirname(file)).toBe(dir);
+      }
+      const played = ramp.subarray(44);
+      expect(nonzeroFrames(wavFrames(server![1])).equals(played)).toBe(true);
+      // The worklet's * 0x8000 inverts the / 0x8000, so the tab WAV holds the played audio
+      // bit for bit, from its first frame.
+      expect(nonzeroFrames(wavFrames(tabWav![1])).equals(played)).toBe(true);
+    } finally {
+      if (report) {
+        test
+          .info()
+          .annotations.push({ type: 'dump report', description: report });
+      }
+      fs.unlinkSync(SPEAKER_FIFO);
+    }
+  });
+});
+
 /** Executes audio:player in the page: the state as JSON, or the rejection message. */
 function playerExpression(body: object): string {
   return `window.jupyterapp.commands
@@ -1254,8 +1431,10 @@ test.describe('real chain', () => {
       .poll(async () => (await speaker(first)).state, { timeout: 10000 })
       .toBe('running');
 
+    // force: the start gate has its own pytest; it keeps this play from racing the tab's
+    // running report on /speaker (ACC-PLAYER-142).
     const played = await first.evaluate(
-      playerExpression({ action: 'play', mode: 'now', path: wav })
+      playerExpression({ action: 'play', mode: 'now', path: wav, force: true })
     );
     const state = JSON.parse(played);
     expect(state.playing).toHaveLength(1);

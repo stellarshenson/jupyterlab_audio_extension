@@ -4,9 +4,14 @@ jest.mock('@jupyterlab/apputils', () => ({
 
 import { Notification } from '@jupyterlab/apputils';
 
+import { float32ToS16leStereo } from '../pcm';
+
 import { Speaker } from '../speaker';
 
-import { SPEAKER_PROCESSOR_NAME } from '../speaker-worklet';
+import {
+  SPEAKER_PROCESSOR_NAME,
+  SPEAKER_WORKLET_SOURCE
+} from '../speaker-worklet';
 
 /**
  * Playback lifecycle tests with minimal Web Audio + WebSocket fakes, as in
@@ -134,22 +139,118 @@ describe('Speaker', () => {
     expect(port.postMessage).toHaveBeenLastCalledWith(third, [third]);
   });
 
-  it('drops audio held longer than 0.5 s, so a late resume plays no backlog', async () => {
+  it('ACC-SPEAK-143: keeps the first 0.5 s of audio that arrives while the context is not running, plays it from the first chunk once it runs, and still cues', async () => {
     const clock = jest.spyOn(performance, 'now').mockReturnValue(1000);
+    const emit = Notification.emit as jest.Mock;
+    emit.mockClear().mockReturnValueOnce('cue');
     await new Speaker(SETTINGS).start();
     const ctx = FakeAudioContext.last;
     const port = FakeWorkletNode.last.port;
     FakeWebSocket.last._open();
-    FakeWebSocket.last._message(new ArrayBuffer(8));
-    clock.mockReturnValue(1400);
-    const fresh = new ArrayBuffer(8);
-    FakeWebSocket.last._message(fresh);
+    for (const now of [1000, 1250, 1500, 1750, 2000]) {
+      clock.mockReturnValue(now);
+      FakeWebSocket.last._message(new Float64Array([now]).buffer); // carries its arrival time
+    }
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(emit).toHaveBeenCalledWith(
+      'This tab is not playing audio: the browser blocks sound until you click or press a key in this tab.',
+      'info',
+      { autoClose: false }
+    );
 
-    clock.mockReturnValue(1501);
+    // The context runs 1 s after the first chunk arrived.
     ctx.allowed = true;
     document.dispatchEvent(new Event('keydown'));
-    expect(port.postMessage.mock.calls).toEqual([[fresh, [fresh]]]);
+    const calls = port.postMessage.mock.calls;
+    // toEqual finds every ArrayBuffer equal, so the chunks are told apart by their content.
+    expect(calls.map(([pcm]) => new Float64Array(pcm)[0])).toEqual([
+      1000, 1250, 1500
+    ]);
+    for (const [pcm, transfer] of calls) {
+      expect(transfer).toHaveLength(1);
+      expect(transfer[0]).toBe(pcm);
+    }
     clock.mockRestore();
+  });
+
+  it('ACC-SPEAK-143: drops held audio whose first chunk arrived more than 1 s before the context runs, plays it from the first chunk within 1 s, and still cues', async () => {
+    const clock = jest.spyOn(performance, 'now');
+    const emit = Notification.emit as jest.Mock;
+    try {
+      for (const [runsAt, held] of [
+        [1900, [1000, 1250]], // 0.9 s after the first chunk
+        [2100, []], // 1.1 s
+        [1000 + 30 * 60 * 1000, []] // 30 min
+      ] as [number, number[]][]) {
+        clock.mockReturnValue(1000);
+        emit.mockClear().mockReturnValueOnce('cue');
+        await new Speaker(SETTINGS).start();
+        const ctx = FakeAudioContext.last;
+        const port = FakeWorkletNode.last.port;
+        const times = (): number[] =>
+          port.postMessage.mock.calls.map(([pcm]) => new Float64Array(pcm)[0]);
+        FakeWebSocket.last._open();
+        for (const now of [1000, 1250, 1600]) {
+          clock.mockReturnValue(now);
+          FakeWebSocket.last._message(new Float64Array([now]).buffer); // carries its arrival time
+        }
+        expect(emit).toHaveBeenCalledTimes(1); // the 1600 chunk is dropped
+        expect(emit).toHaveBeenCalledWith(
+          'This tab is not playing audio: the browser blocks sound until you click or press a key in this tab.',
+          'info',
+          { autoClose: false }
+        );
+
+        clock.mockReturnValue(runsAt);
+        ctx.allowed = true;
+        document.dispatchEvent(new Event('keydown'));
+        expect(times()).toEqual(held);
+        FakeWebSocket.last._message(new Float64Array([runsAt]).buffer);
+        expect(times()).toEqual([...held, runsAt]); // live audio still plays
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('DEF-SPEAK-46: drops held audio more than 1 s old when new audio arrives and holds the new audio from its first chunk', async () => {
+    const clock = jest.spyOn(performance, 'now');
+    const emit = Notification.emit as jest.Mock;
+    try {
+      for (const [arrivals, runsAt, held] of [
+        // two sounds 60 s apart; the context runs 0.3 s after the second began
+        [[1000, 1250, 61000, 61250], 61300, [61000, 61250]],
+        // one continuous sound; the context runs 2 s after it began: held again from 2250
+        [
+          [1000, 1250, 1500, 1750, 2000, 2250, 2500, 2750],
+          3000,
+          [2250, 2500, 2750]
+        ]
+      ] as [number[], number, number[]][]) {
+        clock.mockReturnValue(1000);
+        emit.mockClear().mockReturnValueOnce('cue');
+        await new Speaker(SETTINGS).start();
+        const ctx = FakeAudioContext.last;
+        const port = FakeWorkletNode.last.port;
+        const times = (): number[] =>
+          port.postMessage.mock.calls.map(([pcm]) => new Float64Array(pcm)[0]);
+        FakeWebSocket.last._open();
+        for (const now of arrivals) {
+          clock.mockReturnValue(now);
+          FakeWebSocket.last._message(new Float64Array([now]).buffer); // carries its arrival time
+        }
+        expect(emit).toHaveBeenCalledTimes(1); // the cue still shows
+
+        clock.mockReturnValue(runsAt);
+        ctx.allowed = true;
+        document.dispatchEvent(new Event('keydown'));
+        expect(times()).toEqual(held);
+        FakeWebSocket.last._message(new Float64Array([runsAt]).buffer);
+        expect(times()).toEqual([...held, runsAt]); // live audio still plays
+      }
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('cues once when a suspended tab drops audio, and again after a later suspension', async () => {
@@ -165,7 +266,7 @@ describe('Speaker', () => {
     expect(emit).not.toHaveBeenCalled();
 
     clock.mockReturnValue(1600);
-    FakeWebSocket.last._message(new ArrayBuffer(8)); // the first chunk is now dropped
+    FakeWebSocket.last._message(new ArrayBuffer(8)); // 0.6 s after the first: dropped
     expect(emit).toHaveBeenCalledTimes(1);
     expect(emit).toHaveBeenCalledWith(
       'This tab is not playing audio: the browser blocks sound until you click or press a key in this tab.',
@@ -231,6 +332,45 @@ describe('Speaker', () => {
     target.remove();
   });
 
+  it('relays the server record message to the worklet, sends the recorded PCM on the socket and stops recording when the socket closes', async () => {
+    jest.useFakeTimers(); // holds the reconnect after the drop
+    try {
+      await new Speaker(SETTINGS).start();
+      const ctx = FakeAudioContext.last;
+      const ws = FakeWebSocket.last;
+      const port = FakeWorkletNode.last.port as any;
+      ws._open();
+
+      ws.onmessage?.({ data: '{"record":true}' });
+      expect(ctx.state).toBe('suspended');
+      expect(port.postMessage.mock.calls).toEqual([[true]]);
+      const audio = new ArrayBuffer(8);
+      ws._message(audio); // binary still waits in the held audio
+      expect(port.postMessage.mock.calls).toEqual([[true]]);
+      ctx.state = 'running';
+      ctx.onstatechange?.();
+      expect(port.postMessage.mock.calls).toEqual([[true], [audio, [audio]]]);
+
+      ws.send.mockClear();
+      const recorded = new ArrayBuffer(512);
+      port.onmessage({ data: recorded });
+      expect(ws.send).toHaveBeenCalledTimes(1);
+      expect(ws.send.mock.calls[0][0]).toBe(recorded);
+      const counters = { underruns: 1, skips: 0, refills: 1, playing: true };
+      port.onmessage({ data: counters });
+      expect(JSON.parse(ws.send.mock.calls[1][0])).toEqual({
+        ...counters,
+        sampleRate: 48000,
+        running: true
+      });
+
+      ws._drop(1006);
+      expect(port.postMessage).toHaveBeenLastCalledWith(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('reconnects with a backoff of 500 ms doubling to 10 s', async () => {
     jest.useFakeTimers();
     try {
@@ -273,19 +413,137 @@ describe('ring counters', () => {
           skips: 0,
           refills: 0,
           playing: false,
-          sampleRate: 48000
+          sampleRate: 48000,
+          running: false
         }
       ]);
 
       const counters = { underruns: 1, skips: 2, refills: 3, playing: true };
       port.onmessage({ data: counters });
-      expect(sent()[1]).toEqual({ ...counters, sampleRate: 48000 });
+      expect(sent()[1]).toEqual({
+        ...counters,
+        sampleRate: 48000,
+        running: false
+      });
 
       ws._drop(1006);
       port.onmessage({ data: { ...counters, underruns: 2 } });
       expect(ws.send).toHaveBeenCalledTimes(2); // nothing while closed
     } finally {
       jest.useRealTimers();
+    }
+  });
+
+  it('ACC-PLAYER-142: reports whether its AudioContext runs when the socket opens and at every state change', async () => {
+    await new Speaker(SETTINGS).start();
+    const ctx = FakeAudioContext.last;
+    const ws = FakeWebSocket.last;
+    const last = (): unknown =>
+      JSON.parse(ws.send.mock.calls[ws.send.mock.calls.length - 1][0]);
+
+    ws._open();
+    expect(last()).toEqual({
+      underruns: 0,
+      skips: 0,
+      refills: 0,
+      playing: false,
+      sampleRate: 48000,
+      running: false
+    });
+    ctx.allowed = true;
+    document.dispatchEvent(new Event('keydown'));
+    expect(last()).toMatchObject({ running: true });
+    ctx.state = 'suspended';
+    ctx.onstatechange?.();
+    expect(last()).toMatchObject({ running: false });
+  });
+});
+
+describe('speaker worklet', () => {
+  /** A processor of the shipped worklet source, with a recording port. */
+  function processor(): any {
+    let Processor: any;
+    class FakeProcessor {
+      port: any = { postMessage: jest.fn() };
+    }
+    // jest --coverage instruments the pcm.ts helpers the source embeds by their text.
+    const covNames = [
+      ...new Set(SPEAKER_WORKLET_SOURCE.match(/\bcov_\w+/g) ?? [])
+    ];
+    const inert: any = new Proxy(() => undefined, {
+      get: (_target, key) => (key === Symbol.toPrimitive ? () => 0 : inert),
+      set: () => true,
+      apply: () => inert
+    });
+    new Function(
+      'AudioWorkletProcessor',
+      'registerProcessor',
+      ...covNames,
+      SPEAKER_WORKLET_SOURCE
+    )(
+      FakeProcessor,
+      (name: string, cls: any) => {
+        Processor = cls;
+      },
+      ...covNames.map(() => inert)
+    );
+    return new Processor();
+  }
+
+  it('records its output only between record true and false and outputs the same samples', () => {
+    const recorder = processor();
+    const other = processor();
+    // 0.3 s of distinct nonzero frames: past the 250 ms prebuffer, so every quantum plays
+    const pcm = new ArrayBuffer(14400 * 4);
+    const view = new DataView(pcm);
+    for (let i = 0; i < 14400; i++) {
+      view.setInt16(i * 4, 1 + i, true);
+      view.setInt16(i * 4 + 2, -1 - i, true);
+    }
+    recorder.port.onmessage({ data: pcm.slice(0) });
+    other.port.onmessage({ data: pcm.slice(0) });
+    const buffers = (p: any): ArrayBuffer[] =>
+      p.port.postMessage.mock.calls
+        .map((call: any[]) => call[0])
+        .filter((data: unknown) => data instanceof ArrayBuffer);
+
+    const quanta: number[] = [];
+    const expected: number[] = [];
+    for (let q = 0; q < 100; q++) {
+      if (q === 10) {
+        recorder.port.onmessage({ data: true });
+      }
+      if (q === 60) {
+        recorder.port.onmessage({ data: false });
+      }
+      const heard = [new Float32Array(128), new Float32Array(128)];
+      const plain = [new Float32Array(128), new Float32Array(128)];
+      const before = buffers(recorder).length;
+      recorder.process([], [heard]);
+      other.process([], [plain]);
+      expect(heard).toEqual(plain);
+      if (buffers(recorder).length > before) {
+        quanta.push(q);
+        expected.push(
+          ...new Uint8Array(float32ToS16leStereo(heard[0], heard[1]))
+        );
+      }
+    }
+
+    expect(quanta).toEqual(Array.from({ length: 50 }, (_, i) => 10 + i));
+    const posted: number[] = [];
+    for (const buffer of buffers(recorder)) {
+      posted.push(...new Uint8Array(buffer));
+    }
+    expect(posted).toEqual(expected);
+    expect(buffers(other)).toEqual([]);
+    for (const [data] of other.port.postMessage.mock.calls) {
+      expect(Object.keys(data)).toEqual([
+        'underruns',
+        'skips',
+        'refills',
+        'playing'
+      ]);
     }
   });
 });

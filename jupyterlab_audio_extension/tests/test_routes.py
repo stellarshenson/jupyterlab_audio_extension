@@ -659,6 +659,7 @@ def test_a_listener_counts_drops_and_the_backlog_peak_and_keeps_the_tabs_report(
 
     handler = SpeakerWebSocketHandler.__new__(SpeakerWebSocketHandler)
     handler._pending = 0
+    handler._wavs = {}  # initialize() sets it; no dump records this tab
     handler.write_message = lambda data, binary: concurrent.futures.Future()
 
     def report(underruns, skips, refills, playing):
@@ -945,7 +946,7 @@ async def test_a_reader_that_goes_silent_after_a_read_is_named_while_its_file_pl
         root = Path(jp_serverapp.contents_manager.root_dir)
         (root / "silent.wav").write_bytes(b"RIFF")
         # A real play marks the reader at clock 100.0 and leaves its file playing.
-        await _player(jp_fetch, {"action": "play", "path": "silent.wav"})
+        await _player(jp_fetch, {"action": "play", "path": "silent.wav", "force": True})
         os.write(wfd, b"\x01" * 4092)
         read.wait()  # the reader made this read after the mark
         clock.advance(1.5)
@@ -971,7 +972,8 @@ def ticker(jp_serverapp, monkeypatch):
     """Drive the per-second debug samples without real time. tick() advances the reader's
     clock 1 s and releases one sample; `await ticker.calls.get()` returns once the sampler
     has handed out the previous sample and waits for the next tick. Every paplay is a fake
-    process, and no tab listens unless a test adds one."""
+    process, no tab listens unless a test adds one, and the start gate is off (ACC-PLAYER-142
+    has its own tests)."""
     from types import SimpleNamespace
 
     from jupyterlab_audio_extension import routes
@@ -992,6 +994,7 @@ def ticker(jp_serverapp, monkeypatch):
     monkeypatch.setattr(routes.SpeakerWebSocketHandler, "_listeners", set())
     monkeypatch.setattr(settings["audio_capture_player"], "_spawn", spawn)
     monkeypatch.setattr(settings["audio_capture_speaker"], "_clock", clock)
+    monkeypatch.setattr(settings["audio_capture_player"], "unheard", None)
     return SimpleNamespace(calls=calls, tick=tick, spawn=spawn)
 
 
@@ -1271,6 +1274,523 @@ async def test_interrupting_a_debug_play_leaves_the_file_playing(
         ticker.tick()  # the follow sees the file end and returns
 
 
+# -- dump audio (ACC-PLAYER-141) ---------------------------------------------------------
+
+# What the fake paplay writes into the pipe sink: the sink's idle output, then distinct
+# nonzero frames.
+_LEAD = bytes(4096)
+_PAYLOAD = b"".join(struct.pack("<hh", 1 + i, -1 - i) for i in range(4096))
+
+
+class PayloadSpawns(Spawns):
+    """Spawns whose paplay writes its data into the pipe sink before it returns, as paplay
+    feeds module-pipe-sink; order, when given, records each spawn."""
+
+    def __init__(self, wfd, data, order=None):
+        super().__init__()
+        self._wfd = wfd
+        self._data = data
+        self._order = order
+
+    def __call__(self, argv, **kwargs):
+        if self._order is not None:
+            self._order.append("spawn")
+        os.write(self._wfd, self._data)
+        return super().__call__(argv, **kwargs)
+
+
+@pytest.fixture
+def dumps(jp_serverapp, tmp_path, monkeypatch):
+    """This server's dumps, writing under tmp_path; no tab listens unless a test adds one."""
+    from jupyterlab_audio_extension import routes
+
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
+    monkeypatch.setattr(player.dumps, "directory", str(tmp_path / "dumps"))
+    monkeypatch.setattr(routes.SpeakerWebSocketHandler, "_listeners", set())
+    return player.dumps
+
+
+@pytest.fixture
+def tail_gate(monkeypatch):
+    """Hold every dump's tail until the test sets the returned event."""
+    from jupyterlab_audio_extension import routes
+
+    gate = asyncio.Event()
+
+    async def tail():
+        await gate.wait()
+
+    monkeypatch.setattr(routes, "_tail", tail)
+    return gate
+
+
+@pytest.fixture
+def no_tail(monkeypatch):
+    """End every dump's tail at once."""
+    from jupyterlab_audio_extension import routes
+
+    async def tail():
+        pass
+
+    monkeypatch.setattr(routes, "_tail", tail)
+
+
+def _messages_to(monkeypatch, method):
+    """A queue that receives each speaker handler that ran method, after it ran."""
+    from jupyterlab_audio_extension import routes
+
+    done = asyncio.Queue()
+    original = getattr(routes.SpeakerWebSocketHandler, method)
+
+    def wrapper(self, *args):
+        original(self, *args)
+        done.put_nowait(self)
+
+    monkeypatch.setattr(routes.SpeakerWebSocketHandler, method, wrapper)
+    return done
+
+
+async def _binary(ws, n):
+    """Speaker messages until n bytes arrived; each must be binary PCM."""
+    data = b""
+    while len(data) < n:
+        message = await ws.read_message()
+        assert isinstance(message, bytes), message
+        data += message
+    return data
+
+
+def _wav_frames(path):
+    """The frames of a dump WAV, which must be s16le stereo at 48 kHz."""
+    with wave.open(path, "rb") as handle:
+        assert (handle.getnchannels(), handle.getsampwidth(), handle.getframerate()) == (
+            2,
+            2,
+            48000,
+        )
+        return handle.readframes(handle.getnframes())
+
+
+async def test_play_debug_dump_audio_prints_the_absolute_path_of_a_server_wav_holding_the_fifo_bytes_from_before_the_payload(
+    jp_fetch,
+    jp_serverapp,
+    jp_http_port,
+    jp_base_url,
+    ticker,
+    dumps,
+    no_tail,
+    speaker_path,
+    monkeypatch,
+):
+    # ACC-PLAYER-141: the dump opens before paplay starts, so the server WAV holds every
+    # byte paplay fed the pipe sink, and the report prints its absolute path. The child
+    # runs the CLI of this tree against this server.
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    (root / "a.wav").write_bytes(b"RIFF")
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
+    wfd = _pipe_sink(speaker_path)
+    order = []
+    spawn = PayloadSpawns(wfd, _LEAD + _PAYLOAD, order)
+    monkeypatch.setattr(player, "_spawn", spawn)
+    begin, tap = dumps.begin, dumps._tap
+    dumped, tapped = threading.Event(), []
+
+    def recording_begin(*args):
+        order.append("begin")
+        begin(*args)
+
+    def counting_tap(data):
+        tap(data)
+        tapped.append(len(data))
+        if sum(tapped) >= len(_LEAD + _PAYLOAD):
+            dumped.set()
+
+    monkeypatch.setattr(dumps, "begin", recording_begin)
+    monkeypatch.setattr(dumps, "_tap", counting_tap)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("JUPYTERHUB_API_TOKEN", "JPY_API_TOKEN", "JUPYTER_TOKEN")
+    }
+    env["JUPYTER_SERVER_URL"] = f"http://127.0.0.1:{jp_http_port}{jp_base_url}"
+    env["JUPYTER_TOKEN"] = jp_serverapp.identity_provider.token
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "jupyterlab_audio_extension.cli",
+            "player",
+            "play",
+            "a.wav",
+            "--debug",
+            "--dump-audio",
+        ],
+        cwd=REPOSITORY,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    loop = asyncio.get_running_loop()
+    try:
+        # blocking reads run off the loop so this server keeps serving the child
+        line = await loop.run_in_executor(None, child.stdout.readline)
+        assert line == b"playing 1 queue 0 paused no stopped no sink ready\n"
+        await loop.run_in_executor(None, dumped.wait)  # the reader dumped what paplay wrote
+        await ticker.calls.get()
+        spawn.processes[0].finish(0)
+        _join(player, 1)  # paplay exited: the dump ends
+        ticker.tick()  # the sample that sees a's end
+        out, err = await loop.run_in_executor(None, child.communicate)
+        assert child.returncode == 0, err
+
+        assert order == ["begin", "spawn"]
+        lines = out.decode().splitlines()
+        wav = lines[-2].removeprefix("dump play 1 server: ")
+        assert lines[-3:] == [
+            f"dump play 1: {os.path.realpath(root / 'a.wav')}",
+            f"dump play 1 server: {wav}",
+            "dump play 1 tabs: none listening",
+        ]
+        assert os.path.isabs(wav) and os.path.dirname(wav) == dumps.directory
+        assert _wav_frames(wav) == _LEAD + _PAYLOAD
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        os.close(wfd)
+
+
+async def test_an_armed_capture_dumps_a_python_player_play_and_writes_the_tab_wav_from_its_binary_frames(
+    jp_fetch, jp_ws_fetch, jp_serverapp, dumps, tail_gate, speaker_path, monkeypatch
+):
+    # ACC-PLAYER-141: armed, a Player.play call from Python, as the dictation extension
+    # makes in a thread, is dumped: the server WAV holds what paplay fed the pipe sink, and
+    # the listening tab records from a text message that comes before any PCM of the play
+    # until one that comes after the tail.
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    (root / "a.wav").write_bytes(b"RIFF")
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
+    reader = jp_serverapp.web_app.settings["audio_capture_speaker"]
+    wfd = _pipe_sink(speaker_path)
+    spawn = PayloadSpawns(wfd, _LEAD + _PAYLOAD)
+    monkeypatch.setattr(player, "_spawn", spawn)
+    received = _messages_to(monkeypatch, "on_message")
+    during = b"".join(struct.pack("<hh", 7 + i, 9 + i) for i in range(256))
+    after = b"".join(struct.pack("<hh", -7 - i, 5) for i in range(128))
+    loop = asyncio.get_running_loop()
+    try:
+        armed = json.loads((await _player(jp_fetch, {"action": "status", "dump_audio": True})).body)
+        assert armed["dump_audio"] == dumps.directory
+        ws = await jp_ws_fetch("jupyterlab-audio-extension", "speaker")
+        await loop.run_in_executor(None, player.play, "a.wav")
+
+        first = await ws.read_message()
+        assert isinstance(first, str) and json.loads(first) == {"record": True}
+        assert await _binary(ws, len(_LEAD + _PAYLOAD)) == _LEAD + _PAYLOAD
+        await ws.write_message(during, binary=True)
+        await received.get()
+        spawn.processes[0].finish(0)
+        _join(player, 1)  # paplay exited; the tail holds the dump open
+        await ws.write_message(after, binary=True)
+        await received.get()
+        tail_gate.set()
+        last = await ws.read_message()  # sent once every WAV of the play is closed
+        assert isinstance(last, str) and json.loads(last) == {"record": False}
+
+        debug = json.loads(
+            (await _player(jp_fetch, {"action": "status", "debug": True})).body
+        )["debug"]
+        [entry] = debug["dumps"]
+        assert entry["tabs"] and entry["server"]
+        assert entry == {
+            "id": 1,
+            "path": os.path.realpath(root / "a.wav"),
+            "server": entry["server"],
+            "tabs": [entry["tabs"][0]],
+            "error": None,
+        }
+        for path in (entry["server"], entry["tabs"][0]):
+            assert os.path.isabs(path) and os.path.dirname(path) == dumps.directory
+        assert _wav_frames(entry["server"]) == _LEAD + _PAYLOAD
+        assert _wav_frames(entry["tabs"][0]) == during + after
+        assert reader.tap is None
+
+        disarmed = json.loads(
+            (await _player(jp_fetch, {"action": "status", "dump_audio": False})).body
+        )
+        assert "dump_audio" not in disarmed
+    finally:
+        os.close(wfd)
+
+
+@pytest.mark.parametrize("case", ["no flag", "disarmed"])
+async def test_without_a_dump_nothing_is_written_and_the_tab_gets_no_record_message(
+    jp_fetch, jp_ws_fetch, jp_serverapp, ticker, dumps, speaker_path, monkeypatch, case
+):
+    # ACC-PLAYER-141: a play without --dump-audio, or one after the capture was disarmed,
+    # writes no file, sets no tap and sends the tab nothing but PCM; the answers keep
+    # their keys.
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    (root / "a.wav").write_bytes(b"RIFF")
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
+    reader = jp_serverapp.web_app.settings["audio_capture_speaker"]
+    wfd = _pipe_sink(speaker_path)
+    spawn = PayloadSpawns(wfd, _LEAD + _PAYLOAD)
+    monkeypatch.setattr(player, "_spawn", spawn)
+    loop = asyncio.get_running_loop()
+    try:
+        ws = await jp_ws_fetch("jupyterlab-audio-extension", "speaker")
+        if case == "no flag":
+            task = asyncio.ensure_future(
+                _player(jp_fetch, {"action": "play", "path": "a.wav", "debug": True})
+            )
+            assert await _binary(ws, len(_LEAD + _PAYLOAD)) == _LEAD + _PAYLOAD
+            await ticker.calls.get()
+            spawn.processes[0].finish(0)
+            _join(player, 1)
+            ticker.tick()
+            assert "dumps" not in json.loads((await task).body)["debug"]
+        else:
+            armed = {"action": "status", "dump_audio": True}
+            assert "dump_audio" in json.loads((await _player(jp_fetch, armed)).body)
+            disarmed = {"action": "status", "dump_audio": False}
+            assert "dump_audio" not in json.loads((await _player(jp_fetch, disarmed)).body)
+            await loop.run_in_executor(None, player.play, "a.wav")
+            assert await _binary(ws, len(_LEAD + _PAYLOAD)) == _LEAD + _PAYLOAD
+            spawn.processes[0].finish(0)
+            _join(player, 1)
+
+        assert not os.path.exists(dumps.directory)
+        assert reader.tap is None
+        plain = json.loads((await _player(jp_fetch, {"action": "status"})).body)
+        assert list(plain) == ["paused", "stopped", "playing", "queue", "sink", "capture"]
+        debug = json.loads(
+            (await _player(jp_fetch, {"action": "status", "debug": True})).body
+        )["debug"]
+        assert "dumps" not in debug
+    finally:
+        os.close(wfd)
+
+
+async def test_a_tab_that_connects_during_a_dump_is_not_recorded_and_one_that_leaves_keeps_its_wav(
+    jp_fetch, jp_ws_fetch, jp_serverapp, dumps, tail_gate, speaker_path, monkeypatch
+):
+    # ACC-PLAYER-141: a tab that connects during a dump missed its start, so it is not
+    # recorded for it; a tab that leaves keeps the WAV of what it played.
+    from jupyterlab_audio_extension.routes import SpeakerWebSocketHandler
+
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    (root / "a.wav").write_bytes(b"RIFF")
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
+    wfd = _pipe_sink(speaker_path)
+    spawn = PayloadSpawns(wfd, _LEAD)
+    monkeypatch.setattr(player, "_spawn", spawn)
+    received = _messages_to(monkeypatch, "on_message")
+    closed = _messages_to(monkeypatch, "on_close")
+    played = b"".join(struct.pack("<hh", 3 + i, -3 - i) for i in range(256))
+    loop = asyncio.get_running_loop()
+    try:
+        await _player(jp_fetch, {"action": "status", "dump_audio": True})
+        first = await jp_ws_fetch("jupyterlab-audio-extension", "speaker")
+        [first_handler] = SpeakerWebSocketHandler._listeners
+        await loop.run_in_executor(None, player.play, "a.wav")
+        assert json.loads(await first.read_message()) == {"record": True}
+        assert await _binary(first, len(_LEAD)) == _LEAD
+
+        later = await jp_ws_fetch("jupyterlab-audio-extension", "speaker")
+        [later_handler] = SpeakerWebSocketHandler._listeners - {first_handler}
+        os.write(wfd, _PAYLOAD)
+        assert await _binary(later, len(_PAYLOAD)) == _PAYLOAD
+        await first.write_message(played, binary=True)
+        assert await received.get() is first_handler
+        first.close()
+        assert await closed.get() is first_handler
+
+        spawn.processes[0].finish(0)
+        _join(player, 1)
+        tail_gate.set()
+        entry = await dumps.wait(1)
+
+        [path] = entry["tabs"]
+        assert path.endswith("-play1-tab0.wav")
+        assert _wav_frames(path) == played
+        assert later_handler._wavs == {}
+    finally:
+        os.close(wfd)
+
+
+async def test_a_dump_that_cannot_be_written_says_why_and_the_file_still_plays(
+    jp_fetch, jp_ws_fetch, jp_serverapp, ticker, dumps, no_tail, speaker_path, tmp_path, monkeypatch
+):
+    # ACC-PLAYER-141: a dump directory that cannot be created names the reason in the
+    # report; the file plays as without a dump.
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    (root / "a.wav").write_bytes(b"RIFF")
+    (tmp_path / "file").write_bytes(b"")
+    directory = str(tmp_path / "file" / "dumps")
+    monkeypatch.setattr(dumps, "directory", directory)
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
+    wfd = _pipe_sink(speaker_path)
+    spawn = PayloadSpawns(wfd, _LEAD + _PAYLOAD)
+    monkeypatch.setattr(player, "_spawn", spawn)
+    try:
+        ws = await jp_ws_fetch("jupyterlab-audio-extension", "speaker")
+        body = {"action": "play", "path": "a.wav", "debug": True, "dump_audio": True}
+        task = asyncio.ensure_future(_player(jp_fetch, body))
+        # the tab gets the payload and no record message
+        assert await _binary(ws, len(_LEAD + _PAYLOAD)) == _LEAD + _PAYLOAD
+        await ticker.calls.get()
+        spawn.processes[0].finish(0)
+        _join(player, 1)
+        ticker.tick()
+        answer = json.loads((await task).body)
+
+        assert answer["debug"]["dumps"] == [
+            {
+                "id": 1,
+                "path": os.path.realpath(root / "a.wav"),
+                "server": None,
+                "tabs": [],
+                "error": f"cannot write {directory}: Not a directory",
+            }
+        ]
+        assert len(spawn.processes) == 1
+    finally:
+        os.close(wfd)
+
+
+class _RecordingListener:
+    """A listening tab for _Dumps: it reports no sample rate and records each _record."""
+
+    _tab = None
+
+    def __init__(self):
+        self.recorded = []
+
+    def _record(self, play_id, wav, entry):
+        self.recorded.append((play_id, wav, entry))
+
+
+def test_a_dump_begun_off_the_loop_records_a_tab_the_loop_reaches_at_once(tmp_path, monkeypatch):
+    # ACC-PLAYER-141: begin() runs on a player thread and the IOLoop may run the tab
+    # recording before begin() returns; this loop runs each callback inside add_callback,
+    # so the dump's entry must exist before the recording is scheduled.
+    from jupyterlab_audio_extension import routes
+
+    listener = _RecordingListener()
+    monkeypatch.setattr(routes.SpeakerWebSocketHandler, "_listeners", {listener})
+    loop = SimpleNamespace(add_callback=lambda callback, *args: callback(*args))
+    dumps = routes._Dumps(SimpleNamespace(tap=None), loop)
+    dumps.directory = str(tmp_path)
+
+    dumps.begin(1, "a.wav", True)
+
+    [(play_id, wav, entry)] = listener.recorded
+    routes._close(wav, entry)
+    routes._close(*dumps._server[1])
+    assert play_id == 1 and entry is dumps._entries[1]
+    [path] = entry["tabs"]
+    assert path.endswith("-play1-tab0.wav") and os.path.dirname(path) == str(tmp_path)
+
+
+async def test_after_a_disarm_no_debug_report_lists_the_dumps_written_while_armed(
+    jp_fetch, jp_serverapp, ticker, dumps, no_tail
+):
+    # ACC-PLAYER-141: the latest dumps are listed only while the capture is armed; after a
+    # disarm, a status --debug answer and a play --debug answer carry no dumps key.
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    (root / "a.wav").write_bytes(b"RIFF")
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
+    loop = asyncio.get_running_loop()
+    await _player(jp_fetch, {"action": "status", "dump_audio": True})
+    await loop.run_in_executor(None, player.play, "a.wav")
+    ticker.spawn.processes[0].finish(0)
+    _join(player, 1)
+    assert (await dumps.wait(1))["server"]
+    await _player(jp_fetch, {"action": "status", "dump_audio": False})
+
+    status = json.loads((await _player(jp_fetch, {"action": "status", "debug": True})).body)
+    assert "dumps" not in status["debug"]
+    task = asyncio.ensure_future(
+        _player(jp_fetch, {"action": "play", "path": "a.wav", "debug": True})
+    )
+    await ticker.calls.get()  # the play started and its follow waits for a second
+    ticker.spawn.processes[1].finish(0)
+    _join(player, 2)
+    ticker.tick()  # the sample that sees the end
+    assert "dumps" not in json.loads((await task).body)["debug"]
+
+
+async def test_an_armed_debug_play_without_dump_audio_reports_only_its_own_dump(
+    jp_fetch, jp_serverapp, ticker, dumps, tail_gate
+):
+    # ACC-PLAYER-141: while armed, a play --debug without dump_audio is dumped, and its
+    # report lists only its own dump, not the dumps written before it.
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    (root / "a.wav").write_bytes(b"RIFF")
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
+    loop = asyncio.get_running_loop()
+    await _player(jp_fetch, {"action": "status", "dump_audio": True})
+    await loop.run_in_executor(None, player.play, "a.wav")
+    ticker.spawn.processes[0].finish(0)
+    _join(player, 1)
+    tail_gate.set()
+    assert (await dumps.wait(1))["server"]
+    tail_gate.clear()
+
+    task = asyncio.ensure_future(
+        _player(jp_fetch, {"action": "play", "path": "a.wav", "debug": True})
+    )
+    await ticker.calls.get()  # the play started and its follow waits for a second
+    ticker.spawn.processes[1].finish(0)
+    _join(player, 2)
+    ticker.tick()  # the sample that sees the end
+    tail_gate.set()
+    answer = json.loads((await task).body)
+    assert answer["debug"]["dumps"] == [await dumps.wait(2)]
+
+
+@pytest.mark.parametrize("case", ["armed after it started", "queued then cleared"])
+async def test_an_armed_debug_play_with_no_dump_of_its_own_lists_no_dumps(
+    jp_fetch, jp_serverapp, ticker, dumps, no_tail, case
+):
+    # DEF-PLAYER-44: a play --debug that has no dump of its own, because it started while
+    # disarmed or a clear removed it from the queue, lists no dumps while armed; status
+    # --debug still lists the latest dumps while armed.
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    for name in ("a.wav", "b.wav", "c.wav"):
+        (root / name).write_bytes(b"RIFF")
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
+    loop = asyncio.get_running_loop()
+    await _player(jp_fetch, {"action": "status", "dump_audio": True})
+    await loop.run_in_executor(None, player.play, "a.wav")
+    ticker.spawn.processes[0].finish(0)
+    _join(player, 1)
+    assert (await dumps.wait(1))["server"]
+
+    if case == "armed after it started":
+        await _player(jp_fetch, {"action": "status", "dump_audio": False})
+        task = asyncio.ensure_future(
+            _player(jp_fetch, {"action": "play", "path": "a.wav", "debug": True})
+        )
+        await ticker.calls.get()  # play 2 started undumped and its follow waits for a second
+        await _player(jp_fetch, {"action": "status", "dump_audio": True})
+        ticker.spawn.processes[1].finish(0)
+        _join(player, 2)
+    else:
+        await loop.run_in_executor(None, player.play, "c.wav")  # play 2 keeps playing
+        task = asyncio.ensure_future(
+            _player(jp_fetch, {"action": "play", "path": "b.wav", "debug": True})
+        )
+        await ticker.calls.get()  # play 3 is queued and its follow waits for a second
+        await _player(jp_fetch, {"action": "clear"})
+    ticker.tick()  # the sample that sees the play end or leave the queue
+    answer = json.loads((await task).body)
+
+    assert "dumps" not in answer["debug"]
+    status = json.loads((await _player(jp_fetch, {"action": "status", "debug": True})).body)
+    assert [d["id"] for d in status["debug"]["dumps"]] == [1]
+
 _CLEAN = {
     "reader": {
         "lock": "held",
@@ -1348,6 +1868,20 @@ _UNREAD = [_set(("reader", key), None) for key in ("window_s", "bytes", "rate", 
             [_set(("reader", "rate"), 190000), _set(("reader", "longest_gap_ms"), 400)],
             "reader: 190000 B/s of 192000 B/s, longest gap 400 ms; the pipe sink dropped audio",
         ),
+        (
+            "ready",
+            # DEF-PLAYER-42: a gap that fills the 64 KiB pipe drops audio at any window rate
+            [_set(("reader", "rate"), 190392), _set(("reader", "longest_gap_ms"), 421)],
+            "reader: 190392 B/s of 192000 B/s, longest gap 421 ms; the pipe sink dropped audio",
+        ),
+        (
+            "ready",
+            # DEF-PLAYER-42: also in a window too short to judge the rate
+            [_set(("reader", "window_s"), 0.5), _set(("reader", "longest_gap_ms"), 400)],
+            "reader: 192000 B/s of 192000 B/s, longest gap 400 ms; the pipe sink dropped audio",
+        ),
+        # the 64 KiB pipe holds 341 ms
+        ("ready", [_set(("reader", "longest_gap_ms"), 341)], "no failing hop"),
         ("ready", [_set(("listeners",), [])], "tab: no tab listens on /speaker"),
         (
             "ready",
@@ -1472,6 +2006,153 @@ def test_an_idle_player_after_a_play_is_not_named_as_a_silent_reader():
     assert _verdict({"state": "ready"}, report, playing=False) == "no failing hop"
 
 
+async def test_a_play_no_tab_hears_is_refused_with_what_to_do_and_force_plays_anyway(
+    jp_fetch, jp_serverapp, monkeypatch
+):
+    # ACC-PLAYER-142: with no tab on /speaker a play is refused, from the route and from
+    # Python, with what to do and before anything changes; force plays anyway.
+    from jupyterlab_audio_extension import routes
+
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
+    spawn = Spawns()
+    monkeypatch.setattr(player, "_spawn", spawn)
+    monkeypatch.setattr(routes.SpeakerWebSocketHandler, "_listeners", set())
+    root = Path(jp_serverapp.contents_manager.root_dir)
+    for name in ("a.wav", "b.wav"):
+        (root / name).write_bytes(b"RIFF")
+    message = (
+        "Cannot play a.wav: no JupyterLab tab is open to hear it; open JupyterLab in a "
+        "browser tab, or add --force (force: true) to play anyway"
+    )
+    loop = asyncio.get_running_loop()
+
+    with pytest.raises(tornado.httpclient.HTTPClientError) as refused:
+        await _player(jp_fetch, {"action": "play", "path": "a.wav"})
+    assert refused.value.code == 400
+    assert _player_message(refused) == message
+    with pytest.raises(ValueError) as raised:
+        await loop.run_in_executor(None, player.play, "a.wav")
+    assert str(raised.value) == message
+    assert _player_state(await _player(jp_fetch, {"action": "status"})) == EMPTY_PLAYER
+    assert spawn.processes == []
+    assert player.debug()["events"] == []
+
+    response = await _player(jp_fetch, {"action": "play", "path": "a.wav", "force": True})
+    assert response.code == 200
+    assert [entry["id"] for entry in _player_state(response)["playing"]] == [1]
+    state = await loop.run_in_executor(None, lambda: player.play("b.wav", force=True))
+    assert [entry["id"] for entry in state["queue"]] == [2]
+
+
+# A tab's ring report on /speaker; each case adds its running key or leaves it out.
+_TAB_REPORT = {"underruns": 0, "skips": 0, "refills": 0, "playing": False, "sampleRate": 48000}
+
+
+@pytest.mark.parametrize(
+    "reports, refused",
+    [
+        ([{"running": False}], True),
+        ([None], False),  # no report yet
+        ([{}], False),  # no running key: a tab on the previous frontend build
+        ([{"running": True}], False),
+        ([{"running": False}, {"running": True}], False),
+    ],
+)
+async def test_a_play_is_refused_only_when_every_tab_reports_its_sound_not_running(
+    jp_fetch, jp_ws_fetch, jp_serverapp, monkeypatch, reports, refused
+):
+    # ACC-PLAYER-142: a tab that has not said whether its sound runs counts as able to play,
+    # so a play is refused only when every tab on /speaker reports its sound not running.
+    from jupyterlab_audio_extension import routes
+
+    player = jp_serverapp.web_app.settings["audio_capture_player"]
+    spawn = Spawns()
+    monkeypatch.setattr(player, "_spawn", spawn)
+    monkeypatch.setattr(routes.SpeakerWebSocketHandler, "_listeners", set())
+    received = _messages_to(monkeypatch, "on_message")
+    (Path(jp_serverapp.contents_manager.root_dir) / "a.wav").write_bytes(b"RIFF")
+    sockets = []
+    try:
+        for report in reports:
+            ws = await jp_ws_fetch("jupyterlab-audio-extension", "speaker")
+            sockets.append(ws)
+            if report is not None:
+                await ws.write_message(json.dumps({**_TAB_REPORT, **report}))
+                await received.get()  # the handler kept the report
+        if refused:
+            with pytest.raises(tornado.httpclient.HTTPClientError) as answer:
+                await _player(jp_fetch, {"action": "play", "path": "a.wav"})
+            assert answer.value.code == 400
+            assert _player_message(answer) == (
+                "Cannot play a.wav: no open JupyterLab tab can play sound yet, because the "
+                "browser blocks sound until you click or press a key in the tab; click in "
+                "JupyterLab outside any embedded frame (for example a notebook output), or add "
+                "--force (force: true) to play anyway"
+            )
+            assert _player_state(await _player(jp_fetch, {"action": "status"})) == EMPTY_PLAYER
+            assert spawn.processes == []
+        else:
+            response = await _player(jp_fetch, {"action": "play", "path": "a.wav"})
+            assert response.code == 200
+            assert [entry["id"] for entry in _player_state(response)["playing"]] == [1]
+    finally:
+        for ws in sockets:
+            ws.close()
+
+
+async def test_a_refused_play_leaves_the_debug_window_of_the_last_accepted_play(
+    jp_fetch, jp_serverapp, speaker_path, monkeypatch
+):
+    # DEF-PLAYER-45: a play refused by the start gate, for a missing file, for a path outside
+    # the root or for a bad mode leaves the debug window of the reader and of each listener
+    # where the last accepted play started it; the next accepted play restarts it.
+    from jupyterlab_audio_extension.routes import SpeakerWebSocketHandler
+
+    wfd = _pipe_sink(speaker_path)
+    listener = SpeakerWebSocketHandler.__new__(SpeakerWebSocketHandler)
+    listener._pending = 0
+    monkeypatch.setattr(SpeakerWebSocketHandler, "_listeners", {listener})
+    settings = jp_serverapp.web_app.settings
+    monkeypatch.setattr(settings["audio_capture_player"], "_spawn", Spawns())
+    reader = settings["audio_capture_speaker"]
+    clock = Clock()
+    monkeypatch.setattr(reader, "_clock", clock)
+    (Path(jp_serverapp.contents_manager.root_dir) / "a.wav").write_bytes(b"RIFF")
+
+    async def refused(body):
+        with pytest.raises(tornado.httpclient.HTTPClientError) as answer:
+            await _player(jp_fetch, body)
+        assert answer.value.code == 400
+
+    try:
+        # The tab has not reported its sound, so it can hear: the play marks at clock 100.0.
+        await _player(jp_fetch, {"action": "play", "path": "a.wav"})
+        listener._dropped = 4092
+        listener._tab = {**_TAB_REPORT, "running": False}
+        clock.advance(1.5)
+
+        await refused({"action": "play", "path": "a.wav"})  # no tab can play sound yet
+        SpeakerWebSocketHandler._listeners.discard(listener)
+        await refused({"action": "play", "path": "a.wav"})  # no tab is open
+        SpeakerWebSocketHandler._listeners.add(listener)
+        await refused({"action": "play", "path": "missing.wav", "force": True})
+        await refused({"action": "play", "path": "../../outside.wav", "force": True})
+        await refused({"action": "play", "path": "a.wav", "mode": "later", "force": True})
+        debug = await _debug_report(jp_fetch)
+
+        assert debug["reader"]["no_reads_s"] == 1.5
+        assert debug["listeners"][0]["dropped_bytes"] == 4092
+        assert debug["verdict"] == "reader: no reads for 1.5 s since the last play or resume"
+
+        await _player(jp_fetch, {"action": "play", "path": "a.wav", "force": True})  # queued
+        debug = await _debug_report(jp_fetch)
+
+        assert debug["reader"]["no_reads_s"] == 0.0
+        assert debug["listeners"][0]["dropped_bytes"] == 0
+    finally:
+        os.close(wfd)
+
+
 async def test_player_status_reports_where_captured_audio_is_delivered(
     jp_fetch, voice_sink_path
 ):
@@ -1552,7 +2233,7 @@ async def test_player_route_refuses_a_file_that_does_not_decode(
     root = Path(jp_serverapp.contents_manager.root_dir)
     (root / "not-audio.wav").write_bytes(b"not audio")
     with pytest.raises(tornado.httpclient.HTTPClientError) as refused:
-        await _player(jp_fetch, {"action": "play", "path": "not-audio.wav"})
+        await _player(jp_fetch, {"action": "play", "path": "not-audio.wav", "force": True})
     assert refused.value.code == 400
     assert "not-audio.wav" in _player_message(refused)
     response = await _player(jp_fetch, {"action": "status"})
@@ -1588,7 +2269,7 @@ async def test_a_second_load_stops_the_previous_players_paplay(
     # from the previous load remains.
     root = Path(jp_serverapp.contents_manager.root_dir)
     _tone_wav(root / "reload-tone.wav")
-    await _player(jp_fetch, {"action": "play", "path": "reload-tone.wav"})
+    await _player(jp_fetch, {"action": "play", "path": "reload-tone.wav", "force": True})
     assert _player_pids(root)
     previous = jp_serverapp.web_app.settings["audio_capture_player"]
 

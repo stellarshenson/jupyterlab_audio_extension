@@ -862,6 +862,10 @@ def _env_url_and_token(monkeypatch, base="http://127.0.0.1:8888"):
     [
         (["player", "play", "a.wav"], {"action": "play", "path": "a.wav", "mode": "queue"}),
         (["player", "play", "a.wav", "--now"], {"action": "play", "path": "a.wav", "mode": "now"}),
+        (
+            ["player", "play", "a.wav", "--force"],
+            {"action": "play", "path": "a.wav", "mode": "queue", "force": True},
+        ),
         (["player", "pause"], {"action": "pause"}),
         (["player", "resume"], {"action": "resume"}),
         (["player", "stop"], {"action": "stop"}),
@@ -1433,6 +1437,132 @@ def test_player_play_debug_json_waits_without_a_read_timeout_and_prints_the_answ
 
     assert cli.main(["player", "play", "a.wav", "--json"]) == 0
     assert seen[-1][1] == 10
+
+
+def test_player_play_dump_audio_sends_dump_audio_and_prints_each_wav_path_after_the_verdict(
+    player_server, capsys
+):
+    # ACC-PLAYER-141: --debug --dump-audio sends dump_audio true and prints the absolute
+    # path of each WAV of the play after the verdict.
+    dumps = [
+        {
+            "id": 1,
+            "path": "/work/a.wav",
+            "server": "/d/x-play1-server.wav",
+            "tabs": ["/d/x-play1-tab0.wav", "/d/x-play1-tab1.wav"],
+            "error": None,
+        }
+    ]
+    final = dict(_STATE, debug={**_DEBUG, "seconds": _SECONDS, "dumps": dumps})
+    stream = [_STATE, *_SECONDS, final]
+    player_server.responder = lambda handler: (
+        200,
+        "".join(json.dumps(answer) + "\n" for answer in stream),
+        "application/x-ndjson",
+    )
+    line = "playing 1 queue 1 paused no stopped no sink ready"
+
+    assert cli.main(["player", "play", "a.wav", "--debug", "--dump-audio"]) == 0
+    request = player_server.requests[-1]
+    assert request["accept"] == "application/x-ndjson"
+    assert json.loads(request["body"]) == {
+        "action": "play",
+        "path": "a.wav",
+        "mode": "queue",
+        "debug": True,
+        "dump_audio": True,
+    }
+    assert capsys.readouterr().out.splitlines() == [
+        line,
+        *_SECOND_LINES,
+        *_DEBUG_LINES,
+        "dump play 1: /work/a.wav",
+        "dump play 1 server: /d/x-play1-server.wav",
+        "dump play 1 tab 0: /d/x-play1-tab0.wav",
+        "dump play 1 tab 1: /d/x-play1-tab1.wav",
+    ]
+
+    # A dump no tab listened to, and a dump that could not be written.
+    dumps = [
+        {
+            "id": 2,
+            "path": "/work/b.wav",
+            "server": "/d/x-play2-server.wav",
+            "tabs": [],
+            "error": None,
+        },
+        {
+            "id": 3,
+            "path": "/work/c.wav",
+            "server": None,
+            "tabs": [],
+            "error": "cannot write /d: Permission denied",
+        },
+    ]
+    player_server.responder = lambda handler: (
+        200,
+        json.dumps(dict(_STATE, debug={**_DEBUG, "dumps": dumps})),
+        "application/json",
+    )
+    assert cli.main(["player", "status", "--debug"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        line,
+        *_DEBUG_LINES,
+        "dump play 2: /work/b.wav",
+        "dump play 2 server: /d/x-play2-server.wav",
+        "dump play 2 tabs: none listening",
+        "dump play 3: /work/c.wav",
+        "dump play 3 error: cannot write /d: Permission denied",
+    ]
+
+
+def test_player_play_dump_audio_without_debug_exits_2_and_sends_no_request(
+    player_server, capsys
+):
+    # ACC-PLAYER-141: the WAV paths print only in the debug report.
+    assert cli.main(["player", "play", "a.wav", "--dump-audio"]) == 2
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == (
+        "player play --dump-audio needs --debug: the report that prints the WAV paths comes "
+        "with --debug\n"
+    )
+    assert player_server.requests == []
+
+
+def test_player_status_dump_audio_on_arms_off_disarms_and_an_armed_status_names_the_directory(
+    player_server, capsys
+):
+    # ACC-PLAYER-141: on and off arm and disarm the dump of every play; while armed the
+    # state names the directory and status prints it on a second line.
+    line = "playing 1 queue 1 paused no stopped no sink ready"
+    player_server.responder = lambda handler: (
+        200,
+        json.dumps(dict(_STATE, dump_audio="/d")),
+        "application/json",
+    )
+    assert cli.main(["player", "status", "--dump-audio", "on"]) == 0
+    assert json.loads(player_server.requests[-1]["body"]) == {
+        "action": "status",
+        "dump_audio": True,
+    }
+    assert capsys.readouterr().out.splitlines() == [
+        line,
+        "dump-audio: armed, each play is saved as WAVs in /d",
+    ]
+
+    player_server.responder = lambda handler: (200, json.dumps(_STATE), "application/json")
+    assert cli.main(["player", "status", "--dump-audio", "off"]) == 0
+    assert json.loads(player_server.requests[-1]["body"]) == {
+        "action": "status",
+        "dump_audio": False,
+    }
+    assert capsys.readouterr().out == line + "\n"
+
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["player", "status", "--dump-audio", "yes"])
+    assert exited.value.code == 2
 
 
 def _choices(parser):

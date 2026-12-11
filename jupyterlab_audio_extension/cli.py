@@ -1224,6 +1224,8 @@ def _player_action(body: dict, json_output: bool) -> int:
         sys.stdout.write(raw if raw.endswith("\n") else raw + "\n")
     else:
         print(_summary(state))
+        if state.get("dump_audio"):
+            print(f"dump-audio: armed, each play is saved as WAVs in {state['dump_audio']}")
         if body.get("debug"):
             debug = state.get("debug")
             if isinstance(debug, dict):
@@ -1330,14 +1332,35 @@ def _debug_lines(debug: dict) -> list:
     if not debug["listeners"]:
         lines.append("tabs: none listening")
     lines.append(f"verdict: {debug['verdict']}")
+    # The WAVs of dumped plays (ACC-PLAYER-141).
+    for dump in debug.get("dumps") or []:
+        name = f"dump play {dump['id']}"
+        lines.append(f"{name}: {dump['path']}")
+        if dump["server"]:
+            lines.append(f"{name} server: {dump['server']}")
+            tabs = [f"{name} tab {index}: {tab}" for index, tab in enumerate(dump["tabs"])]
+            lines += tabs or [f"{name} tabs: none listening"]
+        if dump["error"]:
+            lines.append(f"{name} error: {dump['error']}")
     return lines
 
 
 def cmd_player_play(args) -> int:
+    if args.dump_audio and not args.debug:
+        print(
+            "player play --dump-audio needs --debug: the report that prints the WAV paths "
+            "comes with --debug",
+            file=sys.stderr,
+        )
+        return 2
     body = {"action": "play", "path": args.path, "mode": "now" if args.now else "queue"}
+    if args.force:
+        body["force"] = True
     if not args.debug:
         return _player_action(body, args.json)
     body["debug"] = True
+    if args.dump_audio:
+        body["dump_audio"] = True
     try:
         return _player_action(body, args.json)
     except KeyboardInterrupt:
@@ -1348,6 +1371,8 @@ def cmd_player_action(args) -> int:
     body = {"action": args.player_action}
     if getattr(args, "debug", False):  # only status takes --debug
         body["debug"] = True
+    if getattr(args, "dump_audio", None):  # only status takes --dump-audio on|off
+        body["dump_audio"] = args.dump_audio == "on"
     return _player_action(body, args.json)
 
 
@@ -1510,16 +1535,21 @@ def main(argv=None) -> int:
         "the files and the playback processes. Actions: play, pause, resume, stop, clear\n"
         "and status. Each action prints one line by default:\n"
         "  playing N queue M paused yes|no stopped yes|no sink ready|off|missing\n"
+        "While the dump capture is armed, each action also prints a second line naming the\n"
+        "dump directory, except play --debug and any action with --json.\n"
         "--json prints the server's state object verbatim. --debug on play prints one line\n"
         "per second while the file plays (reader bytes and rate, the longest read gap,\n"
         "server drops, the backlog peak and tab counters), then, when it ends, the report\n"
         "since the last play or resume; on status it prints that report, judging the reader\n"
-        "rate only over at least 1 s. The command finds the server from JUPYTER_SERVER_URL,\n"
+        "rate only over at least 1 s. --dump-audio on play saves that play as WAVs and\n"
+        "prints their paths after the report; status --dump-audio on saves every play until\n"
+        "status --dump-audio off. The command finds the server from JUPYTER_SERVER_URL,\n"
         "else from the one running server whose root_dir is JUPYTER_SERVER_ROOT, and\n"
         "authenticates with JUPYTERHUB_API_TOKEN, JPY_API_TOKEN, JUPYTER_TOKEN or that\n"
-        "server's record. Audibility needs a connected JupyterLab tab. player stop ends\n"
-        "playback and leaves the PulseAudio daemon; the top-level stop stops the source\n"
-        "guardian and kills the daemon.",
+        "server's record. A play is refused while no JupyterLab tab is open or no open tab\n"
+        "has its sound on; --force plays anyway. player stop ends playback and leaves the\n"
+        "PulseAudio daemon; the top-level stop stops the source guardian and kills the\n"
+        "daemon.",
         epilog="examples:\n"
         "  jupyterlab_audio player status\n"
         "  jupyterlab_audio player play a.wav\n"
@@ -1550,11 +1580,13 @@ def main(argv=None) -> int:
         "only joins the queue returns at once, and with --debug the command waits until\n"
         "PATH ends. PATH is sent as typed and resolved by the server against the Jupyter\n"
         "contents root; a missing file, a non-file or a path outside the root is refused\n"
-        "with the server's message. Audibility needs a connected JupyterLab tab.",
+        "with the server's message. A play is refused while no JupyterLab tab is open or no\n"
+        "open tab has its sound on; --force plays anyway.",
         epilog="examples:\n"
         "  jupyterlab_audio player play a.wav\n"
         "  jupyterlab_audio player play a.wav --now\n"
-        "  jupyterlab_audio player play a.wav --json",
+        "  jupyterlab_audio player play a.wav --json\n"
+        "  jupyterlab_audio player play a.wav --debug --dump-audio",
         formatter_class=raw,
     )
     p_play.add_argument("path", help="audio file to play, sent as typed")
@@ -1565,6 +1597,18 @@ def main(argv=None) -> int:
         "--json", action="store_true", help="print the server's state object verbatim"
     )
     p_play.add_argument("--debug", action="store_true", help=debug_help)
+    p_play.add_argument(
+        "--dump-audio",
+        action="store_true",
+        help="with --debug, save this play as WAVs, the PCM the server read from speaker.fifo "
+        "and the audio each listening tab played, and print their paths after the report",
+    )
+    p_play.add_argument(
+        "--force",
+        action="store_true",
+        help="play even when no JupyterLab tab can hear it, no tab open or no open tab with its "
+        "sound on, for example with --debug --dump-audio; without it such a play is refused",
+    )
     p_play.set_defaults(func=cmd_player_play)
 
     action_help = {
@@ -1591,7 +1635,10 @@ def main(argv=None) -> int:
             "print the player and speaker sink state",
             "Print the player state as one line by default: playing and queue counts,\n"
             "paused and stopped flags and the speaker sink state. --json prints the\n"
-            "server's state object verbatim.",
+            "server's state object verbatim. --dump-audio on saves every play as WAVs until\n"
+            "--dump-audio off, and status then prints a second line naming their directory.\n"
+            "While armed, --debug also prints the WAV paths of the 8 latest dumps; after\n"
+            "--dump-audio off, it prints no WAV paths.",
         ),
     }
     for name, (help_line, description) in action_help.items():
@@ -1607,6 +1654,12 @@ def main(argv=None) -> int:
         )
         if name == "status":
             action_parser.add_argument("--debug", action="store_true", help=debug_help)
+            action_parser.add_argument(
+                "--dump-audio",
+                choices=("on", "off"),
+                help="on saves every play as WAVs, Player.play calls from Python included, "
+                "until off; status then prints a second line naming the directory",
+            )
         action_parser.set_defaults(func=cmd_player_action, player_action=name)
 
     args = parser.parse_args(argv)

@@ -447,6 +447,35 @@ def test_a_refused_play_now_after_stop_keeps_the_gate_and_the_queue(tmp_path):
         player.close()
 
 
+def test_a_play_no_tab_can_hear_is_refused_before_anything_changes_and_force_plays_anyway(
+    tmp_path,
+):
+    # ACC-PLAYER-142: the start gate. unheard stands in for the routes' readiness check.
+    a, b = _files(tmp_path, "a.wav", "b.wav")
+    spawn = Spawns()
+    player = Player(str(tmp_path), spawn=spawn, clock=Clock())
+    try:
+        player.unheard = lambda: "no tab"
+        with pytest.raises(ValueError) as refused:
+            player.play("a.wav")
+        assert str(refused.value) == "Cannot play a.wav: no tab"
+        assert player.status() == EMPTY_STATE
+        assert spawn.processes == []
+        assert player.debug()["events"] == []
+
+        file_id, state = player.play_with_id("a.wav", force=True)
+        assert file_id == 1  # the refusal consumed no id
+        assert _paths(state, "playing") == [a]
+        state = player.play("b.wav", force=True)
+        assert _paths(state, "queue") == [b]
+
+        player.unheard = lambda: None
+        state = player.play("a.wav")
+        assert _paths(state, "queue") == [b, a]
+    finally:
+        player.close()
+
+
 def test_the_player_writes_nothing_to_disk(tmp_path):
     _files(tmp_path, "a.wav", "b.wav")
     before = sorted(entry.name for entry in tmp_path.iterdir())
@@ -601,3 +630,70 @@ def test_debug_lists_the_file_formats_the_feed_and_the_queue_events(tmp_path):
         ]
     finally:
         player.close()
+
+
+class _RecordingDumps:
+    """A player.dumps stand-in that records each begin and end call."""
+
+    def __init__(self, calls):
+        self._calls = calls
+
+    def begin(self, play_id, path, forced):
+        self._calls.append(("begin", play_id, path, forced))
+
+    def end(self, play_id):
+        self._calls.append(("end", play_id))
+
+
+def test_the_player_begins_a_dump_before_paplay_starts_and_ends_it_at_every_paplay_exit(
+    tmp_path,
+):
+    # ACC-PLAYER-141: the dump opens before paplay exists, so it holds the start of the
+    # play, and ends at every paplay exit: a monitored end, a refused start, a failed spawn.
+    a, b, c = _files(tmp_path, "a.wav", "b.wav", "c.wav")
+    calls = []
+
+    def recording(spawn):
+        def call(argv, **kwargs):
+            calls.append(("spawn", argv[-1]))
+            return spawn(argv, **kwargs)
+
+        return call
+
+    spawn = Spawns()
+    player = Player(str(tmp_path), spawn=recording(spawn), clock=Clock())
+    player.dumps = _RecordingDumps(calls)
+    try:
+        player.play("a.wav")
+        assert calls == [("begin", 1, a, False), ("spawn", a)]
+        player.play("b.wav")
+        assert calls == [("begin", 1, a, False), ("spawn", a)]  # b waits in the queue
+
+        spawn.processes[0].finish(0)
+        player._records[0].thread.join()  # the monitor ended a and started b
+        assert calls[2:] == [("end", 1), ("begin", 2, b, False), ("spawn", b)]
+        spawn.processes[1].finish(0)
+        player._records[1].thread.join()
+        assert calls[5:] == [("end", 2)]
+
+        player.play_with_id("c.wav", "now", dump=True)
+        assert calls[6:] == [("begin", 3, c, True), ("spawn", c)]
+    finally:
+        player.close()
+
+    calls.clear()
+    refused = Player(str(tmp_path), spawn=recording(Spawns(returncode=1)), clock=Clock())
+    refused.dumps = _RecordingDumps(calls)
+    with pytest.raises(ValueError):
+        refused.play("a.wav")
+    assert calls == [("begin", 1, a, False), ("spawn", a), ("end", 1)]
+
+    def missing(argv, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", "paplay")
+
+    calls.clear()
+    failed = Player(str(tmp_path), spawn=missing, clock=Clock())
+    failed.dumps = _RecordingDumps(calls)
+    with pytest.raises(ValueError):
+        failed.play("a.wav")
+    assert calls == [("begin", 1, a, False), ("end", 1)]

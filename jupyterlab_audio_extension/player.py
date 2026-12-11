@@ -26,9 +26,10 @@ ACTIVE = ("playing", "paused")
 class _Record:
     """One file in the player."""
 
-    def __init__(self, id, path):
+    def __init__(self, id, path, dump=False):
         self.id = id
         self.path = path
+        self.dump = dump
         self.state = "queued"
         self.process = None
         self.start = None
@@ -54,22 +55,41 @@ class Player:
         self._closed = False
         # (clock(), text) of the latest queue events, for the debug report.
         self._events = collections.deque(maxlen=32)
+        # The WAV dumps (ACC-PLAYER-141), set by the routes: begin() runs before a paplay
+        # starts and end() once it has exited.
+        self.dumps = None
+        # The start gate (ACC-PLAYER-142), set by the routes: a callable returning why no tab
+        # can hear a play, or None; a Player without it has no gate.
+        self.unheard = None
 
     # -- actions ----------------------------------------------------------------------
 
-    def play(self, path, mode="queue"):
-        """Queue a file, or start it at once with mode 'now'; returns the state."""
-        return self.play_with_id(path, mode)[1]
+    def play(self, path, mode="queue", force=False):
+        """Queue a file, or start it at once with mode 'now'; returns the state. A play no
+        tab can hear is refused with ValueError unless force (ACC-PLAYER-142)."""
+        return self.play_with_id(path, mode, force=force)[1]
 
-    def play_with_id(self, path, mode="queue"):
-        """play() that also names the new file: returns (id, state)."""
+    def check(self, path, mode="queue", force=False):
+        """The resolved path of a play, or ValueError for a refusal: a bad mode, a missing
+        path, a path outside the root, no such file, and no tab that can hear it unless
+        force (ACC-PLAYER-142)."""
         if mode not in ("queue", "now"):
             raise ValueError(f"Unknown play mode {mode!r}: use 'queue' or 'now'")
         resolved = self._resolve(path)
+        reason = None if force or self.unheard is None else self.unheard()
+        if reason:
+            raise ValueError(f"Cannot play {path}: {reason}")
+        return resolved
+
+    def play_with_id(self, path, mode="queue", dump=False, force=False):
+        """play() that also names the new file: returns (id, state). dump saves the play
+        as WAVs when it starts (ACC-PLAYER-141); a play no tab can hear is refused unless
+        force (ACC-PLAYER-142)."""
+        resolved = self.check(path, mode, force)
         with self._lock:
             if self._closed:
                 raise ValueError("The player is closed")
-            record = _Record(self._next_id, resolved)
+            record = _Record(self._next_id, resolved, dump)
             self._next_id += 1
             self._records.append(record)
             self._event(f"play {record.id} {mode}")
@@ -225,7 +245,13 @@ class Player:
 
     def _start(self, record):
         """Spawn paplay for a record; the caller starts the monitor under the lock."""
-        record.process = self._spawn(_paplay_argv(record.path), stderr=subprocess.PIPE)
+        if self.dumps is not None:
+            self.dumps.begin(record.id, record.path, record.dump)
+        try:
+            record.process = self._spawn(_paplay_argv(record.path), stderr=subprocess.PIPE)
+        except OSError:
+            self._dump_end(record)
+            raise
         self._event(f"start {record.id} pid {record.process.pid}")
         record.state = "playing"
         record.start = self._clock()
@@ -253,6 +279,7 @@ class Player:
             with self._lock:
                 self._watch(record)
             return None
+        self._dump_end(record)
         with self._lock:
             error = _last_stderr_line(record.process) or f"paplay exited with {returncode}"
             # A refused start leaves the gate as the caller found it.
@@ -264,6 +291,7 @@ class Player:
 
     def _monitor(self, record):
         returncode = record.process.wait()
+        self._dump_end(record)
         with self._lock:
             self._event(f"end {record.id} exit {returncode}")
             if record.state not in ACTIVE:
@@ -284,6 +312,11 @@ class Player:
                     )
             _close_stderr(record.process)
             self._advance()
+
+    def _dump_end(self, record):
+        """End the dump of a record whose paplay exited or never started."""
+        if self.dumps is not None:
+            self.dumps.end(record.id)
 
     def _end(self, record):
         """End a playing or paused record: SIGCONT a paused process, then SIGTERM."""

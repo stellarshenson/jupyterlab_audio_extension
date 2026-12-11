@@ -303,6 +303,29 @@ Playback of the container's default sink in the browser tab
   - log: 2026-12-07T15:16:58Z @kj owner listened to tmp/workflows/speaker-crackle-2/second-reader/: one-reader.wav clean, two-readers.wav crackles as in the lab
   - log: 2026-12-07T17:32:02Z @kj root-cause updated "2026-12-07T15:03:22Z @kj a second jupyter server reads speaker.fifo: every /opt/conda server loads the server half (config.d) with the live default sink and starts a SpeakerReader at load (**init**.py:89-91); the pipe gives each write to one reader, so the lab gets about 71% of the audio with about 80 splices per 12 s" -> "a second jupyter server reads speaker.fifo: every /opt/conda server loads the server half (config.d) with the live default sink and starts a SpeakerReader at load (`__init__.py:89-91`); the pipe gives each write to one reader, so the lab gets about 71% of the audio with about 80 splices per 12 s"
   - log: 2026-12-08T11:27:29Z @kj closed
+- [x] `DEF-SPEAK-43-RING-START` **Late burst drops the start of a speech in the tab ring** - MINOR; a tab main-thread stall or a _held release of 0.5 s or more at a speech start overflows SpeakerRing before it plays, and push overwrites the oldest frames, which are the speech start: 6.6 ms lost at 500 ms, 100 ms at 600 ms; shows as overflow skips
+  - evidence: SpeakerRing.push drops new frames while full and not playing; Jest burst cases red on base, green now; merge run wf_5a20f9f0-cca: merge verifier ACCEPT, gates ACCEPT (Jest 131/131, pytest 279 passed, lint clean, BUMP=none make install, Galata 51 passed 2 skipped 0 failed 0 flaky), review SHIP round 3; worktree run wf_8c04f2b8-a3e review SHIP round 2
+  - related: ACC-SPEAK-33-LATENCY
+  - related: ACC-PLAYER-142-START-GATE
+  - related: ACC-SPEAK-143-HOLD-START
+  - repro: node tmp/workflows/dump-audio/audit/ring_start.mjs: the real SpeakerRing fed the SUSPENDED-start stream with every message held 600 ms never plays the first 100 ms of payload (7 overflow skips)
+  - test-tags: UNIT
+  - root-cause: 2026-12-11T11:02:21Z @kj SpeakerRing.push (src/pcm.ts:121-138) overwrites the oldest frame when full; before the first frame plays the oldest frames are the speech start, and the sink lead before the payload is only 21.3 ms
+  - log: 2026-12-11T11:02:21Z @kj added
+  - log: 2026-12-11T11:55:30Z @kj owner decision 2026-12-11: fix with the ring keeping the start before it plays (ACC-SPEAK-33-LATENCY amended) plus the start gate ACC-PLAYER-142-START-GATE
+  - log: 2026-12-11T12:00:50Z @kj symptom the owner hears: the first word of an agent speech is sometimes cut, e.g. grimaldus voice-a6a1be34 cut at 10:05:54 CET 2026-12-11 and whole at 10:39:24; this defect is its candidate cause (dictation DEF-VOICE-50-FIRST-WORD); browser-to-Windows hop not measured
+  - log: 2026-12-11T12:00:50Z @kj design, one protection per step: dictation 0.4 s -70 dBFS noise lead-in (ACC-VOICE-224-LEAD-IN) covers up to about 0.9 s late; ring keeps the start (ACC-SPEAK-33-LATENCY); start gate (ACC-PLAYER-142-START-GATE); --dump-audio measures the next cut (ACC-PLAYER-141-DUMP-AUDIO)
+  - log: 2026-12-11T15:51:08Z @kj closed; reason: evidence names the fix, the red-first test and both workflow runs
+  - log: 2026-12-11T17:12:12Z @kj owner live test 2026-12-11T17:11Z: dictation speak 3.7 s to 1 listening tab, 0 bytes dropped, first word heard, owner accepted
+- [x] `DEF-SPEAK-46-STALE-HOLD` **Expired hold blocks a later sound** - MEDIUM; while the tab's sound is blocked, held audio older than 1 s stays held; a later sound fails the hold filter against the stale first chunk and is dropped, so after the click it plays only from the click on
+  - evidence: src/speaker.ts:99-112 drops an expired hold when new audio arrives; the new stale-hold test fails on the pre tree (received []) and passes now; Jest 133/133, pytest 282 passed, Galata 51 passed 0 failed; review wf_b9ff8094-e5a SHIP round 2
+  - related: ACC-SPEAK-143-HOLD-START - the hold rule this defect breaks
+  - repro: Jest: hold a sound with the context suspended, advance 2 s, send a second sound, run the context; the second sound must play from its first chunk
+  - test-tags: UNIT
+  - root-cause: 2026-12-11T17:49:27Z @kj src/speaker.ts _play: the hold filter measures each new chunk against _held[0].at; expired held audio is dropped only when the context runs, not when new audio arrives
+  - log: 2026-12-11T17:49:27Z @kj added
+  - log: 2026-12-11T19:18:57Z @kj closed
+  - log: 2026-12-11T19:19:03Z @kj edited evidence "src/speaker.ts:99-112 drops an expired hold when new audio arrives; the DEF-SPEAK-46 test fails on the pre tree (received []) and passes now; Jest 133/133, pytest 282 passed, Galata 51 passed 0 failed; review wf_b9ff8094-e5a SHIP round 2" -> "src/speaker.ts:99-112 drops an expired hold when new audio arrives; the new stale-hold test fails on the pre tree (received []) and passes now; Jest 133/133, pytest 282 passed, Galata 51 passed 0 failed; review wf_b9ff8094-e5a SHIP round 2"
 
 ## Mic capture (frontend) `MIC`
 
@@ -368,6 +391,29 @@ Server-side player and its transport state
   - log: 2026-12-07T20:52:56Z @kj added
   - log: 2026-12-07T20:53:06Z @kj edited test-tags added "UNIT"
   - log: 2026-12-08T11:25:39Z @kj closed
+- [x] `DEF-PLAYER-42-GAP-VERDICT` **Debug verdict misses a pipe-sink drop** - MINOR; status --debug says 'no failing hop' after a 341-420 ms reader gap made the pipe sink drop 21-72 ms of a play; the verdict reads only the window rate, which stays above 0.99 x 192000 B/s
+  - evidence: _verdict names the reader and the pipe-sink drop when the longest gap exceeds 341 ms; test_routes.py verdict rows (421 ms gap at 190392 B/s) red on base, green now; merge run wf_5a20f9f0-cca: merge verifier ACCEPT, gates ACCEPT (Jest 131/131, pytest 279 passed, lint clean, BUMP=none make install, Galata 51 passed 2 skipped 0 failed 0 flaky), review SHIP round 3; worktree run wf_8c04f2b8-a3e review SHIP round 2
+  - repro: python3 tmp/workflows/dump-audio/audit/server_batch.py OUT.json, play 'gil 400': FIFO misses 72.1 ms at payload 327.9 ms; status --debug prints longest gap 421 ms and verdict 'no failing hop'
+  - test-tags: UNIT
+  - root-cause: 2026-12-11T11:02:21Z @kj _verdict (routes.py:631-637) names the reader hop only when the window rate is below 0.99 x 192000 B/s; one 341-420 ms gap in an 8.6 s window keeps the rate at 190392-191528 B/s
+  - log: 2026-12-11T11:02:21Z @kj added
+  - log: 2026-12-11T15:51:08Z @kj closed; reason: evidence names the fix, the red-first test and both workflow runs
+- [x] `DEF-PLAYER-44-DUMP-LIST` **Armed debug play lists other plays dumps** - MINOR; an armed play --debug with no dump of its own (armed after it started, or queued and cleared) prints the 8 latest dumps of other plays; owner ruled 2026-12-11 that it lists none
+  - evidence: _follow is the only writer of a play report's dumps; the armed listing shows only on status --debug; run wf_0ba2eaab-5d2 review SHIP round 2; Jest 132/132, pytest 282, Galata 51 passed 0 failed
+  - related: ACC-PLAYER-141-DUMP-AUDIO
+  - root-cause: 2026-12-11T15:51:09Z @kj two writers of a play report dumps: _debug adds the latest dumps while armed (routes.py:595-598) and _follow sets them for a dumped play
+  - repro: status --dump-audio on; play --debug --dump-audio a.wav; play --debug b.wav queued behind c.wav, then clear: report lists the dump of a.wav
+  - log: 2026-12-11T15:51:09Z @kj added
+  - log: 2026-12-11T17:46:55Z @kj closed
+- [x] `DEF-PLAYER-45-REFUSED-WINDOW` **Refused play restarts the debug window** - MINOR; PlayerHandler.post marks the debug window before play_with_id can refuse, so a play the start gate refuses (or a missing file) resets the reader window and status --debug names the reader; owner ruled 2026-12-11 that a refused play does not count
+  - evidence: Player.check runs before _mark, so mode, path and start-gate refusals leave the debug window alone; a refusal after paplay starts still resets it, owner ruling pending; run wf_0ba2eaab-5d2 SHIP round 2; pytest 282, Galata 51 passed
+  - related: ACC-PLAYER-135-DEBUG
+  - related: ACC-PLAYER-139-SILENCE
+  - root-cause: 2026-12-11T15:51:09Z @kj PlayerHandler.post calls _mark (routes.py:497-498) before Player.play_with_id resolves the path and checks the start gate (player.py:79-81)
+  - repro: no tab on /speaker; player play a.wav (refused); player status --debug after 2 s prints reader: no reads for 2.0 s and a reader verdict
+  - log: 2026-12-11T15:51:09Z @kj added
+  - log: 2026-12-11T17:46:55Z @kj closed
+  - log: 2026-12-11T17:49:15Z @kj owner ruled 2026-12-11: a play paplay refuses after it starts (undecodable file, spawn error) may restart the debug window; known limit, recorded at routes.py:498-500, no new defect
 
 ## Agent skill `AGENT`
 

@@ -116,6 +116,16 @@ const plugin: JupyterFrontEndPlugin<void> = {
               type: 'boolean',
               description:
                 'For play: answer once when the file ends with the report since the last play or resume and its per-second samples; for status: add that report - file formats, the feed, queue events, per-hop counters and a verdict naming the first failing hop'
+            },
+            dump_audio: {
+              type: 'boolean',
+              description:
+                'For play: save this play as WAVs (the PCM the server read and the audio each listening tab played); the report lists their paths. For status: true arms the capture of every play, false disarms it'
+            },
+            force: {
+              type: 'boolean',
+              description:
+                'For play: play even when no JupyterLab tab can hear it (no tab is open, or no open tab has its sound on); without it such a play is refused with a message saying what to do'
             }
           },
           required: ['action']

@@ -1,4 +1,5 @@
 import {
+  float32ToS16leStereo,
   floatToS16LE,
   Framer,
   FRAME_BYTES,
@@ -113,14 +114,15 @@ describe('SpeakerRing', () => {
     ]);
   });
 
-  it('keeps at most its capacity by dropping the oldest frames', () => {
+  it('ACC-SPEAK-33: once playing, an overflow drops the oldest frames', () => {
     const ring = new SpeakerRing(4, 8);
-    push(ring, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    push(ring, [1, 2, 3, 4]);
+    expect(pull(ring)).toEqual([
+      [1, 2],
+      [-1, -2]
+    ]); // playing
+    push(ring, [5, 6, 7, 8, 9, 10, 11, 12]);
     expect([pull(ring), pull(ring), pull(ring), pull(ring)]).toEqual([
-      [
-        [3, 4],
-        [-3, -4]
-      ],
       [
         [5, 6],
         [-5, -6]
@@ -132,13 +134,45 @@ describe('SpeakerRing', () => {
       [
         [9, 10],
         [-9, -10]
+      ],
+      [
+        [11, 12],
+        [-11, -12]
       ]
     ]);
     expect(pull(ring)).toEqual([
       [0, 0],
       [0, 0]
     ]);
+    expect(ring.report()?.skips).toBe(1);
   });
+
+  it.each([0.4, 0.6, 0.8, 1])(
+    'DEF-SPEAK-43, ACC-SPEAK-33: a %s s burst into an idle ring plays from its first frame and drops the frames past 0.5 s',
+    seconds => {
+      // the worklet's ring: 250 ms prebuffer, 500 ms capacity at 48 kHz
+      const ring = new SpeakerRing(12000, 24000);
+      const n = Math.round(seconds * 48000);
+      for (let start = 0; start < n; start += 960) {
+        const values = Array.from(
+          { length: Math.min(960, n - start) },
+          (_, i) => start + i + 1
+        );
+        push(ring, values);
+      }
+      const heard: number[] = [];
+      for (let q = 0; q <= Math.ceil(n / 128); q++) {
+        const left = new Float32Array(128);
+        ring.pull(left, new Float32Array(128));
+        heard.push(...Array.from(left).filter(v => v !== 0));
+      }
+      const k = heard.length;
+      expect(heard).toEqual(Array.from({ length: k }, (_, i) => i + 1));
+      expect(k).toBeGreaterThanOrEqual(14400); // the first 300 ms play
+      expect(k).toBeLessThanOrEqual(24000); // no frame past 500 ms
+      expect(ring.skips > 0).toBe(n > 24000);
+    }
+  );
 
   it('counts underruns, overflow skips and refills on a deterministic trace', () => {
     const ring = new SpeakerRing(4, 8);
@@ -162,5 +196,21 @@ describe('SpeakerRing', () => {
       refills: 2,
       playing: true
     });
+  });
+});
+
+describe('float32ToS16leStereo', () => {
+  it('is the exact inverse of s16leStereoToFloat32', () => {
+    // every int16 value on the left, the same values reversed on the right
+    const pcm = new ArrayBuffer(65536 * 4);
+    const view = new DataView(pcm);
+    for (let i = 0; i < 65536; i++) {
+      view.setInt16(i * 4, i - 32768, true);
+      view.setInt16(i * 4 + 2, 32767 - i, true);
+    }
+    const [left, right] = s16leStereoToFloat32(pcm);
+    expect(new Uint8Array(float32ToS16leStereo(left, right))).toEqual(
+      new Uint8Array(pcm)
+    );
   });
 });

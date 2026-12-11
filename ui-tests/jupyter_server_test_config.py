@@ -4,12 +4,15 @@
 opens the server to the world and provide access to JupyterLab
 JavaScript objects through the global window variable.
 """
+import asyncio
 import json
 import os
 from tempfile import mkdtemp
 
 from jupyterlab.commands import get_app_dir
 from jupyterlab.galata import configure_jupyter_server
+
+from jupyterlab_audio_extension import routes
 
 configure_jupyter_server(c)
 
@@ -28,6 +31,36 @@ c.ServerApp.port = int(os.environ.get("JUPYTER_TEST_PORT") or "8888")
 
 # The specs create this FIFO and read it, standing in for PulseAudio's module-pipe-source.
 c.AudioCapture.sink_path = os.environ["VOICE_TEST_SINK"]
+
+# The player's paplay on the test server is the stub that writes into the private speaker
+# FIFO, so no test play reaches a live daemon; the real chain keeps the real paplay.
+if not os.environ.get("VOICE_TEST_PULSE_SERVER"):
+    os.environ["PATH"] = (
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "bin")
+        + os.pathsep
+        + os.environ["PATH"]
+    )
+
+# A dump's recording ends when the dump spec's tab has sent the played file back, followed by
+# the text 'tail-end', not after the product's 1.5 s tail, so no spec depends on that timer.
+tail_end = asyncio.Event()
+on_message = routes.SpeakerWebSocketHandler.on_message
+
+
+def _on_message(self, message):
+    if message == "tail-end":
+        tail_end.set()
+    else:
+        on_message(self, message)
+
+
+async def _tail():
+    await tail_end.wait()
+    tail_end.clear()
+
+
+routes.SpeakerWebSocketHandler.on_message = _on_message
+routes._tail = _tail
 
 # The sandbox sees /opt/conda's dictation extension, whose frontend adds a pill item, a
 # divider and a settings card the specs assert absent. JupyterLab reads page_config.json

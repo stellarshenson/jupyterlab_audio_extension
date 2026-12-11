@@ -84,9 +84,30 @@ export function s16leStereoToFloat32(
 }
 
 /**
+ * Convert one Float32 array per channel to interleaved stereo s16le PCM: the exact inverse
+ * of s16leStereoToFloat32 for its outputs.
+ *
+ * The speaker worklet embeds this function's source, so it must not reference anything
+ * outside its own body.
+ */
+export function float32ToS16leStereo(
+  left: Float32Array,
+  right: Float32Array
+): ArrayBuffer {
+  const pcm = new ArrayBuffer(left.length * 4);
+  const view = new DataView(pcm);
+  for (let i = 0; i < left.length; i++) {
+    view.setInt16(i * 4, Math.round(left[i] * 0x8000), true);
+    view.setInt16(i * 4 + 2, Math.round(right[i] * 0x8000), true);
+  }
+  return pcm;
+}
+
+/**
  * Stereo ring buffer of the speaker player. It plays only once `prebuffer` frames are
  * queued, again after an underrun, outputs silence while it waits, and holds at most
- * `capacity` frames by dropping the oldest.
+ * `capacity` frames: before it plays it drops the newest frames past capacity, so a late
+ * burst keeps its start (DEF-SPEAK-43), and while it plays it drops the oldest.
  *
  * The speaker worklet embeds this class's source, so it must not reference anything
  * outside its own body.
@@ -102,6 +123,11 @@ export class SpeakerRing {
     const capacity = this._left.length;
     let skipped = false;
     for (let i = 0; i < left.length; i++) {
+      if (this._size === capacity && !this._playing) {
+        // Not playing yet: keep the start of the burst, drop the later frames.
+        skipped = true;
+        break;
+      }
       const end = (this._start + this._size) % capacity;
       this._left[end] = left[i];
       this._right[end] = right[i];
@@ -164,7 +190,7 @@ export class SpeakerRing {
 
   /** Pulls that found less than one render quantum while playing. */
   underruns = 0;
-  /** Pushes that overwrote at least one unplayed frame. */
+  /** Pushes that dropped at least one frame: the newest before playing, the oldest while playing. */
   skips = 0;
   /** Prebuffer fills that started playback. */
   refills = 0;

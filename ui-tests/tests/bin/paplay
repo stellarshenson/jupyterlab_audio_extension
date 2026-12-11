@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""paplay stand-in on the Galata test server: plays a 48 kHz stereo s16le WAV (the last
+argument) into the private speaker FIFO at real-time pace, as paplay into module-pipe-sink
+would, then exits 0.
+
+0.5 s of silence follows the file, as the pipe sink's idle output follows a play, so the
+tab's ring buffer plays out its last partial render quantum.
+"""
+
+import os
+import sys
+import time
+import wave
+
+BYTES_PER_SECOND = 48000 * 4  # s16le stereo
+CHUNK = 4096  # PIPE_BUF, so each write is all or nothing
+
+with wave.open(sys.argv[-1], "rb") as handle:
+    pcm = handle.readframes(handle.getnframes())
+pcm += bytes(BYTES_PER_SECOND // 2)
+# Opened read-write, as the pipe sink holds it.
+fifo = os.path.join(os.path.dirname(os.environ["VOICE_TEST_SINK"]), "speaker.fifo")
+fd = os.open(fifo, os.O_RDWR)
+try:
+    start = time.monotonic()
+    for offset in range(0, len(pcm), CHUNK):
+        due = start + offset / BYTES_PER_SECOND
+        time.sleep(max(0.0, due - time.monotonic()))
+        os.write(fd, pcm[offset : offset + CHUNK])
+finally:
+    os.close(fd)

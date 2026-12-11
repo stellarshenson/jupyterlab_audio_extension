@@ -6,7 +6,8 @@ tab listens, so the pipe never holds old audio: with no listener the data is dis
 a tab that connects later hears live audio only.
 
 The thread hands each chunk to the listener callback, which the ``/speaker`` websocket
-handler sets. Every chunk is a whole number of s16le stereo sample frames.
+handler sets. Every chunk is a whole number of s16le stereo sample frames. While a dump
+records (ACC-PLAYER-141), it also hands every read, as read, to the tap the routes set.
 
 A FIFO gives each write to one reader, so only one server process reads it: the reader
 holds an exclusive lock on ``.speaker.lock`` beside the FIFO, and a server that finds the
@@ -69,6 +70,9 @@ class SpeakerReader:
         self._stretch = 0.0
         # Called on the reader thread with each chunk; None while no tab listens.
         self.listener = None
+        # Called on the reader thread with every read, as read, while a dump records
+        # (ACC-PLAYER-141); None otherwise.
+        self.tap = None
 
     @property
     def path(self):
@@ -232,6 +236,9 @@ class SpeakerReader:
                     self._stretch = max(self._stretch, now - max(self._since, self._last))
                 self._last = now
                 self._total += len(data)
+            tap = self.tap
+            if tap is not None:
+                tap(data)
             data = rest + data
             end = len(data) - len(data) % FRAME_BYTES
             rest = data[end:]
