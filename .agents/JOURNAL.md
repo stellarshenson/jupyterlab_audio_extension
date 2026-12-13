@@ -424,4 +424,8 @@ This journal tracks substantive work on documents, diagrams, and documentation c
 140. **Task - 1.0.71 release** (v1.0.71): publishes in-memory stream playback for the dictation WAV policy and the three review fixes<br>
      **Result**: `Player.play_bytes(data, mode='queue', force=False)` plays a complete WAV held in memory through `paplay --raw` on `/dev/stdin`, sharing the queue engine, start gate, pause/resume/stop, status and dumps with file plays; ACC-PLAYER-144..148 all closed. The devils-advocate review returned SHIP in round 1 with 11 MINOR findings, none material; fixed the debug feed line naming a file during a stream, restored the file-header read outside the player lock, added the malformed-WAV refusal test, and reworded the ACC-144 hint; declined the template dedup, `_record_argv` inline and a real-pipe writer test. Gates: Jest 133, pytest 288, auth pass, Galata 51 passed 2 skipped. Runs `wf_5961843e-3a3`, `wf_6c9f1871-103`, `wf_9f864346-f22`, `wf_e9848b1d-854`.
 
+141. **Task [Short] - 1.0.72 release** (v1.0.72): owner ran the release command on a clean tree, no code change since 1.0.71<br>
+     **Result**: `make publish` raises the patch from 1.0.71 to 1.0.72 and uploads the unchanged sources to npm and PyPI; `CHANGELOG.md` section 1.0.72 added.
+
+
 
