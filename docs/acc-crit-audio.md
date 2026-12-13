@@ -722,6 +722,37 @@ Server-side virtual player: one command, a queue and parallel playback, in-memor
   - log: 2026-12-11T11:55:30Z @kj owner decision 2026-12-11: warn and refuse when no tab is connected, unless --force or a similar flag, for example to play into a dump file; owner: if this needs to be in the audio extension, so be it
   - log: 2026-12-11T15:51:08Z @kj amended text "a play is refused with a warning naming the reason when no tab is connected to /speaker or no connected tab has its sound running; --force (route body force true) plays anyway, for example to dump to a file; Player.play from Python refuses the same way" -> "a play is refused with a warning naming the reason when no tab is connected to /speaker or no connected tab has its sound running; the no-sound warning says to click in JupyterLab outside any embedded frame; --force (route body force true) plays anyway; Player.play from Python refuses the same way"; reason: owner ruling 2026-12-11: keep the AudioContext check, reword the refusal for clicks inside embedded frames
   - log: 2026-12-11T17:46:55Z @kj closed
+- [x] `ACC-PLAYER-144-STREAM-PLAY` **Play audio held in memory** - HIGH; the player plays audio bytes without a file: a stream play queues, starts and ends like a file play, and its status names the stream
+  - evidence: test_play_bytes_plays_a_wav_from_memory_and_the_status_names_the_stream_acc_player_144_stream_play passes; gates: Jest 133, pytest 287, auth pass, Galata 51 passed 2 skipped
+  - test: pytest test_player.py: submit a stream play with a stub paplay, assert the status names the stream label while playing and is empty when the stub ends, and the frames reach paplay on stdin with the raw argv
+  - test-tags: UNIT
+  - log: 2026-12-13T18:42:50Z @kj added
+  - log: 2026-12-13T19:06:26Z @kj closed
+  - log: 2026-12-13T19:10:51Z @kj edited test "pytest test_player.py: submit a stream play with a stub paplay, assert status queued then playing then done, and that no file is opened" -> "pytest test_player.py: submit a stream play with a stub paplay, assert the status names the stream label while playing and is empty when the stub ends, and the frames reach paplay on stdin with the raw argv"
+- [x] `ACC-PLAYER-145-STREAM-ORDER` **Stream plays in queue order** - HIGH; a stream play waits behind the active record and starts when the earlier one ends, exactly as a queued file play
+  - evidence: test_a_stream_play_waits_behind_the_active_record_acc_player_145_stream_order passes; gates: Jest 133, pytest 287, auth pass, Galata 51 passed 2 skipped
+  - test: pytest test_player.py: queue a file then a stream, assert the stream starts only after the file ends
+  - test-tags: UNIT
+  - log: 2026-12-13T18:42:51Z @kj added
+  - log: 2026-12-13T19:06:29Z @kj closed
+- [x] `ACC-PLAYER-146-STREAM-GATE` **The start gate covers streams** - HIGH; the start gate refuses a stream play when no tab can hear it, unless force is set, exactly as for a file play
+  - evidence: test_a_stream_play_no_tab_can_hear_is_refused_and_force_plays_anyway_acc_player_146_stream_gate passes; gates: Jest 133, pytest 287, auth pass, Galata 51 passed 2 skipped
+  - test: pytest test_player.py: with no tab listening, assert a stream play raises ValueError; with force it starts
+  - test-tags: UNIT
+  - log: 2026-12-13T18:42:51Z @kj added
+  - log: 2026-12-13T19:06:29Z @kj closed
+- [x] `ACC-PLAYER-147-STREAM-CONTROLS` **Pause, resume and stop apply to streams** - MEDIUM; pause, resume and stop act on a playing stream exactly as on a playing file
+  - evidence: test_pause_resume_and_stop_act_on_a_playing_stream_acc_player_147_stream_controls passes; gates: Jest 133, pytest 287, auth pass, Galata 51 passed 2 skipped
+  - test: pytest test_player.py: pause, resume and stop a playing stream, assert each state
+  - test-tags: UNIT
+  - log: 2026-12-13T18:42:51Z @kj added
+  - log: 2026-12-13T19:06:29Z @kj closed
+- [x] `ACC-PLAYER-148-STREAM-DUMP` **Stream plays are dumped when dumps are on** - LOW; with audio dumps enabled, a stream play's audio is saved as a WAV exactly as a file play's is
+  - evidence: test_an_armed_capture_dumps_a_stream_play_as_a_wav_acc_player_148_stream_dump passes; gates: Jest 133, pytest 287, auth pass, Galata 51 passed 2 skipped
+  - test: pytest test_player.py: dumps on, play a stream, assert its WAV dump exists and matches the bytes
+  - test-tags: UNIT
+  - log: 2026-12-13T18:42:51Z @kj added
+  - log: 2026-12-13T19:06:29Z @kj closed
 
 ## Playback controls (status bar) `CTRL`
 

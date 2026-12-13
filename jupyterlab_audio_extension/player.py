@@ -1,10 +1,12 @@
-"""The virtual player: an ordered queue of audio files played through PulseAudio.
+"""The virtual player: an ordered queue of audio files and in-memory WAV streams played
+through PulseAudio.
 
-One ``paplay`` process per playing file; PulseAudio mixes the concurrent clients. The
+One ``paplay`` process per playing record; PulseAudio mixes the concurrent clients. The
 state lives in server memory only, and the ``/player`` route drives it.
 """
 
 import collections
+import io
 import os
 import signal
 import subprocess
@@ -21,15 +23,19 @@ START_GRACE_S = 0.2
 # Seconds between SIGTERM and SIGKILL for a stopped process.
 KILL_AFTER_S = 2.0
 ACTIVE = ("playing", "paused")
+# The WAV sample widths paplay's raw mode takes, in bytes.
+_SAMPLE_FORMATS = {1: "u8", 2: "s16le", 3: "s24le", 4: "s32le"}
 
 
 class _Record:
-    """One file in the player."""
+    """One file or stream in the player."""
 
-    def __init__(self, id, path, dump=False):
+    def __init__(self, id, path, dump=False, stream=None):
         self.id = id
         self.path = path
         self.dump = dump
+        # The in-memory WAV of a stream play; None for a file play.
+        self.stream = stream
         self.state = "queued"
         self.process = None
         self.start = None
@@ -41,7 +47,8 @@ class _Record:
 
 
 class Player:
-    """Plays audio files through PulseAudio, with a queue, pause and a stop gate."""
+    """Plays audio files and in-memory WAV streams through PulseAudio, with a queue, pause
+    and a stop gate."""
 
     def __init__(self, root_dir, log=None, spawn=None, clock=None):
         self._root = os.path.realpath(root_dir)
@@ -73,10 +80,9 @@ class Player:
         """The resolved path of a play, or ValueError for a refusal: a bad mode, a missing
         path, a path outside the root, no such file, and no tab that can hear it unless
         force (ACC-PLAYER-142)."""
-        if mode not in ("queue", "now"):
-            raise ValueError(f"Unknown play mode {mode!r}: use 'queue' or 'now'")
+        _mode(mode)
         resolved = self._resolve(path)
-        reason = None if force or self.unheard is None else self.unheard()
+        reason = self._gate(force)
         if reason:
             raise ValueError(f"Cannot play {path}: {reason}")
         return resolved
@@ -86,36 +92,20 @@ class Player:
         as WAVs when it starts (ACC-PLAYER-141); a play no tab can hear is refused unless
         force (ACC-PLAYER-142)."""
         resolved = self.check(path, mode, force)
-        with self._lock:
-            if self._closed:
-                raise ValueError("The player is closed")
-            record = _Record(self._next_id, resolved, dump)
-            self._next_id += 1
-            self._records.append(record)
-            self._event(f"play {record.id} {mode}")
-            started = None
-            if mode == "now":
-                started = record
-            elif not self._active():
-                # The queue head may be an earlier record; a new file behind it waits.
-                started = next(r for r in self._records if r.state == "queued")
-            was_stopped = self._stopped
-            if started is not None:
-                try:
-                    self._start(started)
-                except OSError as exc:
-                    self._records.remove(record)
-                    raise ValueError(f"Cannot play {started.path}: {exc}")
-                # A play clears the gate only once its start succeeds.
-                self._stopped = False
-        if started is not None:
-            rejection = self._await_start(started, was_stopped)
-            if rejection:
-                with self._lock:
-                    if record is not started and record.state == "queued":
-                        self._records.remove(record)
-                raise ValueError(rejection)
-        return record.id, self.status()
+        return self._play(lambda play_id: _Record(play_id, resolved, dump), mode)
+
+    def play_bytes(self, data, mode="queue", force=False):
+        """Play a complete WAV held in memory, byte for byte, as play() plays a file:
+        returns the state. A play no tab can hear is refused unless force
+        (ACC-PLAYER-142)."""
+        _mode(mode)
+        stream = _stream(data)
+        reason = self._gate(force)
+        if reason:
+            raise ValueError(f"Cannot play the stream: {reason}")
+        return self._play(
+            lambda play_id: _Record(play_id, stream.label, stream=stream), mode
+        )[1]
 
     def pause(self):
         with self._lock:
@@ -162,20 +152,36 @@ class Player:
             return self._state()
 
     def debug(self):
-        """The player hop of the debug report: each file's format, the feed, the events."""
+        """The player hop of the debug report: each record's format, the feed, the events."""
         with self._lock:
             now = self._clock()
-            files = [
-                (record.id, record.path)
+            records = [
+                (record.id, record.path, record.stream)
                 for record in self._records
                 if record.state in ACTIVE or record.state == "queued"
             ]
+            active = next(
+                (record for record in self._records if record.state in ACTIVE), None
+            )
+            feed = (
+                _paplay_stream_argv(active.stream)
+                if active is not None and active.stream is not None
+                else _paplay_argv("FILE")
+            )
             events = [{"ago_s": round(now - at, 2), "event": text} for at, text in self._events]
+        files = [
+            (
+                id,
+                path,
+                stream.description if stream is not None else _file_format(path),
+            )
+            for id, path, stream in records
+        ]
         return {
             "files": [
-                {"id": id, "path": path, "format": _file_format(path)} for id, path in files
+                {"id": id, "path": path, "format": format_} for id, path, format_ in files
             ],
-            "feed": " ".join(_paplay_argv("FILE"))
+            "feed": " ".join(feed)
             + " → PulseAudio default sink → speaker FIFO (s16le 48000 Hz 2 ch)",
             "events": events,
         }
@@ -232,6 +238,44 @@ class Player:
 
     # -- engine -----------------------------------------------------------------------
 
+    def _gate(self, force):
+        """Why no tab can hear a play, or None; force bypasses the gate (ACC-PLAYER-142)."""
+        return None if force or self.unheard is None else self.unheard()
+
+    def _play(self, make_record, mode):
+        """The queue engine shared by file and stream plays: append the record, start it
+        when its turn comes, and return (id, state); the caller applied the gate."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("The player is closed")
+            record = make_record(self._next_id)
+            self._next_id += 1
+            self._records.append(record)
+            self._event(f"play {record.id} {mode}")
+            started = None
+            if mode == "now":
+                started = record
+            elif not self._active():
+                # The queue head may be an earlier record; a new play behind it waits.
+                started = next(r for r in self._records if r.state == "queued")
+            was_stopped = self._stopped
+            if started is not None:
+                try:
+                    self._start(started)
+                except OSError as exc:
+                    self._records.remove(record)
+                    raise ValueError(f"Cannot play {started.path}: {exc}")
+                # A play clears the gate only once its start succeeds.
+                self._stopped = False
+        if started is not None:
+            rejection = self._await_start(started, was_stopped)
+            if rejection:
+                with self._lock:
+                    if record is not started and record.state == "queued":
+                        self._records.remove(record)
+                raise ValueError(rejection)
+        return record.id, self.status()
+
     def _resolve(self, path):
         """The absolute path, refused unless it is an existing file under the root."""
         if not isinstance(path, str) or not path.strip():
@@ -247,15 +291,36 @@ class Player:
         """Spawn paplay for a record; the caller starts the monitor under the lock."""
         if self.dumps is not None:
             self.dumps.begin(record.id, record.path, record.dump)
+        kwargs = {"stderr": subprocess.PIPE}
+        if record.stream is not None:
+            kwargs["stdin"] = subprocess.PIPE
         try:
-            record.process = self._spawn(_paplay_argv(record.path), stderr=subprocess.PIPE)
+            record.process = self._spawn(_record_argv(record), **kwargs)
         except OSError:
             self._dump_end(record)
             raise
+        if record.stream is not None:
+            # Feed before the start grace waits: a short stream may end inside it.
+            threading.Thread(
+                target=self._feed,
+                args=(record,),
+                name="audio-player-feed",
+                daemon=True,
+            ).start()
         self._event(f"start {record.id} pid {record.process.pid}")
         record.state = "playing"
         record.start = self._clock()
         record.paused_total = 0.0
+
+    def _feed(self, record):
+        """Write a stream's frames into paplay's stdin; the write blocks while it plays."""
+        try:
+            record.process.stdin.write(record.stream.data)
+        except (OSError, ValueError):
+            pass  # paplay stopped or exited; the monitor records the end
+        finally:
+            record.stream.data = None  # the frames are spent; do not keep them
+            _close_stdin(record.process)
 
     def _watch(self, record):
         record.thread = threading.Thread(
@@ -345,6 +410,73 @@ def _paplay_argv(path):
     return ["paplay", f"--client-name={CLIENT_NAME}", f"--latency-msec={LATENCY_MS}", path]
 
 
+def _record_argv(record):
+    """The playback client's command line for one record."""
+    if record.stream is not None:
+        return _paplay_stream_argv(record.stream)
+    return _paplay_argv(record.path)
+
+
+def _paplay_stream_argv(stream):
+    """The raw-mode command line that feeds a stream from stdin. '/dev/stdin', not '-':
+    paplay 16.1 opens '-' as a file name."""
+    return [
+        "paplay",
+        f"--client-name={CLIENT_NAME}",
+        f"--latency-msec={LATENCY_MS}",
+        "--raw",
+        f"--format={stream.format}",
+        f"--rate={stream.rate}",
+        f"--channels={stream.channels}",
+        "/dev/stdin",
+    ]
+
+
+def _mode(mode):
+    """Refuse an unknown play mode; check() and play_bytes() share the wording."""
+    if mode not in ("queue", "now"):
+        raise ValueError(f"Unknown play mode {mode!r}: use 'queue' or 'now'")
+
+
+class _Stream:
+    """A complete WAV held in memory: the raw PCM paplay takes and how to describe it."""
+
+    def __init__(self, data, rate, channels, format, width, frames):
+        self.data = data
+        self.rate = rate
+        self.channels = channels
+        self.format = format
+        self.description = (
+            f"wav {rate} Hz {channels} ch {width * 8} bit {frames / rate:.3f} s"
+        )
+        # A clear in-memory label that cannot be mistaken for a filesystem path.
+        self.label = f"<stream {self.description}>"
+
+
+def _stream(data):
+    """A complete WAV as bytes, parsed for paplay's raw mode; ValueError says why not."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise ValueError("Cannot play the stream: not a WAV file (expected bytes)")
+    try:
+        with wave.open(io.BytesIO(bytes(data)), "rb") as handle:
+            rate = handle.getframerate()
+            channels = handle.getnchannels()
+            width = handle.getsampwidth()
+            frames = handle.getnframes()
+            pcm = handle.readframes(frames)
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(f"Cannot play the stream: not a WAV file ({exc})") from exc
+    if rate <= 0 or channels <= 0:
+        raise ValueError(
+            f"Cannot play the stream: {rate} Hz, {channels} channels is not playable"
+        )
+    if width not in _SAMPLE_FORMATS:
+        raise ValueError(
+            f"Cannot play the stream: a {width * 8} bit sample width is not playable"
+        )
+    return _Stream(pcm, rate, channels, _SAMPLE_FORMATS[width], width, frames)
+
+
 def _file_format(path):
     """The format of an audio file, for the debug report."""
     try:
@@ -381,6 +513,15 @@ def _kill(process):
 
 def _close_stderr(process):
     stream = getattr(process, "stderr", None)
+    if stream is not None:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _close_stdin(process):
+    stream = getattr(process, "stdin", None)
     if stream is not None:
         try:
             stream.close()

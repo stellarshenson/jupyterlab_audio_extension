@@ -26,6 +26,7 @@ A paused record stays in ``playing`` with its position frozen; ``paused`` says i
 audible. ``stopped`` is the gate that stop sets so the queue does not advance.
 """
 
+import asyncio
 import io
 import math
 import os
@@ -35,6 +36,7 @@ import subprocess
 import threading
 import time
 import wave
+from types import SimpleNamespace
 
 import pytest
 
@@ -43,20 +45,34 @@ from jupyterlab_audio_extension.player import Player
 EMPTY_STATE = {"paused": False, "stopped": False, "playing": [], "queue": []}
 
 
+class _FakeStdin(io.BytesIO):
+    """The stdin pipe of a fake process: signals its close and keeps its bytes readable
+    afterwards, so a test can see what the player fed paplay."""
+
+    def __init__(self):
+        super().__init__()
+        self.done = threading.Event()
+
+    def close(self):
+        self.done.set()
+
+
 class FakeProcess:
     """A paplay stand-in.
 
     ``send_signal`` records the signal; SIGTERM and SIGKILL end the process, as they end
     real paplay, so the player's monitor thread returns. The pid is not a live one: if the
     player used ``os.kill`` instead of ``process.send_signal``, nothing would be signalled.
+    ``stdin`` is a readable pipe only when the spawn asked for one, as a stream play does.
     """
 
-    def __init__(self, argv, stderr=b"", returncode=None):
+    def __init__(self, argv, stderr=b"", returncode=None, stdin=None):
         self.argv = list(argv)
         self.pid = 2**31 - 1
         self.returncode = returncode
         self.signals = []
         self.stderr = io.BytesIO(stderr)
+        self.stdin = _FakeStdin() if stdin is not None else None
         self._done = threading.Event()
         if returncode is not None:
             self._done.set()
@@ -94,7 +110,12 @@ class Spawns:
         self.processes = []
 
     def __call__(self, argv, **kwargs):
-        process = FakeProcess(argv, stderr=self.stderr, returncode=self.returncode)
+        process = FakeProcess(
+            argv,
+            stderr=self.stderr,
+            returncode=self.returncode,
+            stdin=kwargs.get("stdin"),
+        )
         self.processes.append(process)
         return process
 
@@ -120,6 +141,28 @@ def _files(tmp_path, *names):
 
 def _paths(state, key):
     return [entry["path"] for entry in state[key]]
+
+
+def _wav_bytes(frames, rate=24000, channels=1, width=2):
+    """A complete WAV file held in memory, as bytes."""
+    data = io.BytesIO()
+    with wave.open(data, "wb") as handle:
+        handle.setnchannels(channels)
+        handle.setsampwidth(width)
+        handle.setframerate(rate)
+        handle.writeframes(frames)
+    return data.getvalue()
+
+
+def _wav_frames(path):
+    """The frames of a dump WAV, which must be s16le stereo at 48 kHz."""
+    with wave.open(path, "rb") as handle:
+        assert (handle.getnchannels(), handle.getsampwidth(), handle.getframerate()) == (
+            2,
+            2,
+            48000,
+        )
+        return handle.readframes(handle.getnframes())
 
 
 def test_play_queues_and_starts_the_next_file_in_order(tmp_path):
@@ -476,6 +519,150 @@ def test_a_play_no_tab_can_hear_is_refused_before_anything_changes_and_force_pla
         player.close()
 
 
+def test_play_bytes_plays_a_wav_from_memory_and_the_status_names_the_stream_acc_player_144_stream_play(
+    tmp_path,
+):
+    # ACC-PLAYER-144: a complete WAV in memory plays from stdin, and the status names the
+    # stream where a file play shows its path.
+    frames = b"\x01\x02" * 12000  # 0.5 s of mono s16 at 24 kHz
+    spawn = Spawns()
+    player = Player(str(tmp_path), spawn=spawn, clock=Clock())
+    try:
+        state = player.play_bytes(_wav_bytes(frames))
+        label = "<stream wav 24000 Hz 1 ch 16 bit 0.500 s>"
+        assert _paths(state, "playing") == [label]
+        assert state["queue"] == []
+
+        process = spawn.processes[0]
+        assert process.argv[0] == "paplay"
+        assert "--raw" in process.argv
+        assert "--format=s16le" in process.argv
+        assert "--rate=24000" in process.argv
+        assert "--channels=1" in process.argv
+        assert "/dev/stdin" in process.argv
+        assert process.stdin is not None and process.stdin.done.wait(5)
+        assert process.stdin.getvalue() == frames  # the WAV's frames, fed to paplay
+
+        process.finish(0)
+        player._records[0].thread.join()
+        assert player.status()["playing"] == []
+    finally:
+        player.close()
+
+
+def test_play_bytes_refuses_a_malformed_wav_and_consumes_no_id_acc_player_144_stream_play(
+    tmp_path,
+):
+    # ACC-PLAYER-144: a byte string that is not a WAV is refused before any record, spawn,
+    # event or id exists.
+    (a,) = _files(tmp_path, "a.wav")
+    spawn = Spawns()
+    player = Player(str(tmp_path), spawn=spawn, clock=Clock())
+    try:
+        with pytest.raises(ValueError) as refused:
+            player.play_bytes(b"not a wav")
+        assert "not a WAV" in str(refused.value)
+        assert player.status() == EMPTY_STATE
+        assert spawn.processes == []
+        assert player.debug()["events"] == []
+
+        play_id, state = player.play_with_id("a.wav", force=True)
+        assert play_id == 1  # the refusal consumed no id
+        assert _paths(state, "playing") == [a]
+    finally:
+        player.close()
+
+
+def test_a_stream_play_waits_behind_the_active_record_acc_player_145_stream_order(
+    tmp_path,
+):
+    # ACC-PLAYER-145: a stream play takes the next queue slot behind an active file play
+    # and starts when it ends, exactly as a queued file play.
+    (a,) = _files(tmp_path, "a.wav")
+    spawn = Spawns()
+    player = Player(str(tmp_path), spawn=spawn, clock=Clock())
+    frames = b"\x00\x00" * 8000  # 0.5 s of mono s16 at 16 kHz
+    try:
+        assert _paths(player.play("a.wav"), "playing") == [a]
+        state = player.play_bytes(_wav_bytes(frames, rate=16000))
+        label = "<stream wav 16000 Hz 1 ch 16 bit 0.500 s>"
+        assert _paths(state, "playing") == [a]
+        assert _paths(state, "queue") == [label]
+        assert len(spawn.processes) == 1  # a queued stream starts no process
+
+        spawn.processes[0].finish(0)
+        player._records[0].thread.join()
+        state = player.status()
+        assert _paths(state, "playing") == [label]
+        assert state["queue"] == []
+        assert len(spawn.processes) == 2
+    finally:
+        player.close()
+
+
+def test_a_stream_play_no_tab_can_hear_is_refused_and_force_plays_anyway_acc_player_146_stream_gate(
+    tmp_path,
+):
+    # ACC-PLAYER-146: the start gate refuses a stream play exactly as a file play.
+    spawn = Spawns()
+    player = Player(str(tmp_path), spawn=spawn, clock=Clock())
+    data = _wav_bytes(b"\x00\x00" * 24000)
+    try:
+        player.unheard = lambda: "no tab"
+        with pytest.raises(ValueError) as refused:
+            player.play_bytes(data)
+        assert str(refused.value) == "Cannot play the stream: no tab"
+        assert player.status() == EMPTY_STATE
+        assert spawn.processes == []
+        assert player.debug()["events"] == []
+
+        state = player.play_bytes(data, force=True)
+        assert state["playing"][0]["id"] == 1  # the refusal consumed no id
+        assert state["playing"][0]["path"] == "<stream wav 24000 Hz 1 ch 16 bit 1.000 s>"
+    finally:
+        player.close()
+
+
+def test_pause_resume_and_stop_act_on_a_playing_stream_acc_player_147_stream_controls(
+    tmp_path,
+):
+    # ACC-PLAYER-147: the controls act on a playing stream exactly as on a playing file.
+    spawn = Spawns()
+    clock = Clock(100.0)
+    player = Player(str(tmp_path), spawn=spawn, clock=clock)
+    data = _wav_bytes(b"\x00\x00" * 24000)
+    try:
+        label = player.play_bytes(data)["playing"][0]["path"]
+        clock.advance(3.5)
+        assert player.status()["playing"][0]["position_s"] == pytest.approx(
+            3.5, abs=1e-3
+        )
+
+        paused = player.pause()
+        assert paused["paused"] is True
+        assert spawn.processes[0].signals == [signal.SIGSTOP]
+        clock.advance(10.0)
+        assert player.status()["playing"][0]["position_s"] == pytest.approx(
+            3.5, abs=1e-3
+        )
+
+        resumed = player.resume()
+        assert resumed["paused"] is False
+        assert _paths(resumed, "playing") == [label]
+        assert spawn.processes[0].signals == [signal.SIGSTOP, signal.SIGCONT]
+
+        stopped = player.stop()
+        assert stopped["stopped"] is True
+        assert stopped["playing"] == []
+        assert spawn.processes[0].signals == [
+            signal.SIGSTOP,
+            signal.SIGCONT,
+            signal.SIGTERM,
+        ]
+    finally:
+        player.close()
+
+
 def test_the_player_writes_nothing_to_disk(tmp_path):
     _files(tmp_path, "a.wav", "b.wav")
     before = sorted(entry.name for entry in tmp_path.iterdir())
@@ -697,3 +884,40 @@ def test_the_player_begins_a_dump_before_paplay_starts_and_ends_it_at_every_papl
     with pytest.raises(ValueError):
         failed.play("a.wav")
     assert calls == [("begin", 1, a, False), ("end", 1)]
+
+
+def test_an_armed_capture_dumps_a_stream_play_as_a_wav_acc_player_148_stream_dump(
+    tmp_path, monkeypatch
+):
+    # ACC-PLAYER-148: with dumps armed, a stream play is dumped exactly as a file play:
+    # the reader's PCM lands in the server WAV, whose entry names the stream's label.
+    from jupyterlab_audio_extension import routes
+
+    async def no_tail():
+        pass
+
+    monkeypatch.setattr(routes, "_tail", no_tail)
+    monkeypatch.setattr(routes.SpeakerWebSocketHandler, "_listeners", set())
+    loop = routes.IOLoop()
+    reader = SimpleNamespace(tap=None)
+    dumps = routes._Dumps(reader, loop)
+    dumps.directory = str(tmp_path / "dumps")
+    dumps.armed = True
+    spawn = Spawns()
+    player = Player(str(tmp_path), spawn=spawn, clock=Clock())
+    player.dumps = dumps
+    frames = b"".join(struct.pack("<hh", 3 + i, -3 - i) for i in range(512))
+    try:
+        state = player.play_bytes(_wav_bytes(frames))
+        label = state["playing"][0]["path"]
+        reader.tap(frames)  # the PCM the reader read from speaker.fifo during the play
+        spawn.processes[0].finish(0)
+        player._records[0].thread.join()
+        entry = loop.run_sync(lambda: asyncio.wait_for(dumps.wait(1), 5))
+
+        assert entry["path"] == label
+        assert entry["error"] is None
+        assert _wav_frames(entry["server"]) == frames
+    finally:
+        player.close()
+        loop.close()

@@ -2,6 +2,16 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [1.0.71] - 2026-12-13
+
+### Added
+
+- `Player.play_bytes` plays a complete WAV held in memory through `paplay --raw` on stdin, with the same queue order, start gate, pause/resume/stop, status and audio dumps as a file play (ACC-PLAYER-144..148)
+
+### Fixed
+
+- The debug report names the raw stdin argv while a stream plays instead of the file argv
+
 ## [1.0.70] - 2026-12-11
 
 ### Added
