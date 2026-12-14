@@ -427,5 +427,17 @@ This journal tracks substantive work on documents, diagrams, and documentation c
 141. **Task [Short] - 1.0.72 release** (v1.0.72): owner ran the release command on a clean tree, no code change since 1.0.71<br>
      **Result**: `make publish` raises the patch from 1.0.71 to 1.0.72 and uploads the unchanged sources to npm and PyPI; `CHANGELOG.md` section 1.0.72 added.
 
+142. **Task - adversarial review of the in-memory audio stream playback** (v1.0.72): the owner asked for a fresh hostile review of the shipped `play_bytes` path before accepting the stream playback as solid<br>
+     **Result**: Launched `tmp/workflows/stream-review/run.js` as `wf_ab1125b0-ad9`; resume with `Workflow({scriptPath: "tmp/workflows/stream-review/run.js", resumeFromRunId: "wf_ab1125b0-ad9"})`. Prep refreshes the AST graph and returns the ponytail-review rows over the shipped stream path; the devils-advocate loop runs the architect and bug-hunter panel for up to four rounds with the graph and those rows. A PLAN goes to a fix workflow and a pinned confirm; the gates run once after the verifier accepts.
+
+143. **Task - stream playback review SHIP and the batch gates** (v1.0.72): run `wf_ab1125b0-ad9` returned SHIP in round 1: 0 CRITICAL, 0 MAJOR, 7 MINOR, all adjudicated immaterial with an empty change plan<br>
+     **Result**: The architect and bug-hunter panel confirmed the shipped `play_bytes` path: no file opened, raw stdin argv, a daemon writer, the shared engine's queue, gate, controls, status and dumps unchanged, and the malformed-WAV refusal. The seven MINOR findings (wave's bare `RuntimeError` on a corrupt chunk size, a duplicated WAV description sentence, two missing coverage assertions, and diagnostic-feed corners) were refuted as outside the complete-WAV input or as taste, so no code changed. Launched the batch gates `tmp/workflows/stream-review-gates/run.js` as `wf_68c9e9a5-e33`; resume `Workflow({scriptPath: "tmp/workflows/stream-review-gates/run.js", resumeFromRunId: "wf_68c9e9a5-e33"})`; make test, lint and Galata run once.
+
+144. **Task - stream playback gates green** (v1.0.72): run `wf_68c9e9a5-e33` passed the whole batch on the unchanged 1.0.72 tree<br>
+     **Result**: `make test` exit 0 - Jest 133 passed, pytest 288 passed, auth pass; `jlpm run lint:check` exit 0 with 0 warnings and 0 errors; Galata on port 8899 - 51 passed, 2 skipped, 0 failed. The installed package was already 1.0.72 with `play_bytes`, so no reinstall ran; the tree holds only the journal entry. The review found no material finding, so the stream playback stands with no code change.
+
+145. **Task - 1.0.73 release** (v1.0.73): owner ran the release command after the stream playback review SHIP; no code change since 1.0.72<br>
+     **Result**: The review left the tree unchanged, so `make publish` raises the patch from 1.0.72 to 1.0.73 and uploads the same sources to npm and PyPI; `CHANGELOG.md` section 1.0.73 added. No criterion or defect changed, and the lab already holds 1.0.72, so the bump only keeps npm, PyPI and the installed package aligned; the release commit carries the review and gates journal entries 142 to 144.
+
 
 

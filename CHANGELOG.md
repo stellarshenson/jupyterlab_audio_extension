@@ -2,6 +2,12 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## [1.0.73] - 2026-12-14
+
+### Changed
+
+- No functional change; rebuilt and republished from the same sources as 1.0.72
+
 ## [1.0.72] - 2026-12-13
 
 ### Changed
